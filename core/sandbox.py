@@ -1,52 +1,335 @@
 # core/sandbox.py
+"""Session-isolated, persistent stateful Python REPL sandbox with strict env sanitization,
+read-only raw storage, automatic artifact tracking, and context-safe output truncation.
+"""
+
+from __future__ import annotations
+
+import json
 import os
-import uuid
+import re
+import select
+import shutil
+import stat
 import subprocess
-from typing import Dict, Any
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
+WORKSPACES_ROOT = Path(os.getenv("WORKSPACES_DIR", "workspaces")).resolve()
+WORKER_SCRIPT = Path(__file__).resolve().parent / "repl_worker.py"
+
+
+def sanitize_thread_id(thread_id: str) -> str:
+    """Convert arbitrary thread_id into a safe single directory name."""
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]", "_", str(thread_id or "default"))
+    return cleaned[:80] or "default"
+
+
+def truncate_stdout(text: str, max_chars: int = 2200, max_lines: int = 45) -> str:
+    """Bound stdout so giant DataFrame prints never blow up LLM context windows."""
+    if not text:
+        return ""
+    lines = text.splitlines()
+    if len(lines) > max_lines:
+        head = lines[: max_lines - 10]
+        tail = lines[-10:]
+        text = "\n".join(head + [f"... [{len(lines) - max_lines} lines omitted] ..."] + tail)
+    if len(text) > max_chars:
+        half = max_chars - 300
+        text = text[:half] + f"\n... [{len(text) - max_chars} chars omitted] ...\n" + text[-250:]
+    return text
+
+
+def truncate_stderr(text: str, max_lines: int = 18) -> str:
+    """Keep traceback header and root-cause tail while trimming deep library frames."""
+    if not text:
+        return ""
+    lines = text.strip().splitlines()
+    if len(lines) <= max_lines:
+        return text.strip()
+    return "\n".join(lines[:3] + [f"... [{len(lines) - max_lines} traceback lines omitted] ..."] + lines[-(max_lines - 3) :])
+
+
+class SessionSandbox:
+    """Persistent stateful Python execution sandbox isolated to a single session workspace."""
+
+    def __init__(self, thread_id: str, base_dir: Optional[Path] = None, timeout: int = 120):
+        self.thread_id = sanitize_thread_id(thread_id)
+        root = Path(base_dir).resolve() if base_dir else WORKSPACES_ROOT
+        self.workspace_dir = root / self.thread_id
+        self.raw_dir = self.workspace_dir / "raw"
+        self.data_dir = self.workspace_dir / "data"
+        self.models_dir = self.workspace_dir / "models"
+        self.plots_dir = self.workspace_dir / "plots"
+        self.reports_dir = self.workspace_dir / "reports"
+        self.timeout = timeout
+
+        for d in (self.workspace_dir, self.raw_dir, self.data_dir, self.models_dir, self.plots_dir, self.reports_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        self._proc: Optional[subprocess.Popen] = None
+        self._lock = threading.Lock()
+        self.variables: Dict[str, str] = {}
+
+    def register_raw_file(self, src_path: str | Path, dest_name: Optional[str] = None) -> Path:
+        """Copy an uploaded file into the read-only raw/ directory of this session."""
+        src = Path(src_path)
+        name = Path(dest_name or src.name).name
+        dest = self.raw_dir / name
+        if dest.exists():
+            os.chmod(dest, stat.S_IRUSR | stat.S_IWUSR)
+        shutil.copy2(src, dest)
+        # Mark read-only so agent code can never mutate raw user data
+        os.chmod(dest, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+        return dest
+
+    def _build_sanitized_env(self) -> Dict[str, str]:
+        """Strip all host secrets (.env keys, DB URLs, API tokens) from the sandbox subprocess."""
+        mpl_cache = WORKSPACES_ROOT / ".mplcache"
+        mpl_cache.mkdir(parents=True, exist_ok=True)
+        safe_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(self.workspace_dir),
+            "TMPDIR": str(self.workspace_dir / ".tmp"),
+            "MPLBACKEND": "Agg",
+            "MPLCONFIGDIR": str(mpl_cache),
+            "OMP_NUM_THREADS": "2",
+            "OPENBLAS_NUM_THREADS": "2",
+            "MKL_NUM_THREADS": "2",
+            "PYTHONNOUSERSITE": "1",
+            "WORKSPACE_DIR": str(self.workspace_dir),
+            "RAW_DIR": str(self.raw_dir),
+            "DATA_DIR": str(self.data_dir),
+            "MODELS_DIR": str(self.models_dir),
+            "PLOTS_DIR": str(self.plots_dir),
+            "REPORTS_DIR": str(self.reports_dir),
+        }
+        (self.workspace_dir / ".tmp").mkdir(exist_ok=True)
+        return safe_env
+
+    def _ensure_worker(self) -> subprocess.Popen:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+
+        self._proc = subprocess.Popen(
+            [sys.executable, "-u", str(WORKER_SCRIPT)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=str(self.workspace_dir),
+            env=self._build_sanitized_env(),
+            text=True,
+            bufsize=1,
+        )
+        return self._proc
+
+    def _kill_worker(self) -> None:
+        if self._proc is not None:
+            try:
+                self._proc.kill()
+                self._proc.wait(timeout=3)
+            except Exception:
+                pass
+            self._proc = None
+
+    def _snapshot_artifacts(self) -> Dict[str, Dict[str, float]]:
+        def scan(directory: Path) -> Dict[str, float]:
+            if not directory.exists():
+                return {}
+            out = {}
+            for p in directory.iterdir():
+                if p.is_file() and not p.name.startswith("."):
+                    out[p.name] = p.stat().st_mtime
+            return out
+
+        return {
+            "plots": scan(self.plots_dir),
+            "data": scan(self.data_dir),
+            "models": scan(self.models_dir),
+        }
+
+    def list_workspace_inventory(self) -> Dict[str, List[Dict[str, Any]]]:
+        """Return compact file inventory (names + byte sizes) across all workspace folders."""
+        inv: Dict[str, List[Dict[str, Any]]] = {}
+        for label, d in (
+            ("raw", self.raw_dir),
+            ("data", self.data_dir),
+            ("models", self.models_dir),
+            ("plots", self.plots_dir),
+        ):
+            items = []
+            if d.exists():
+                for p in sorted(d.iterdir()):
+                    if p.is_file() and not p.name.startswith("."):
+                        items.append({"name": p.name, "bytes": p.stat().st_size})
+            inv[label] = items
+        return inv
+
+    def _organize_root_artifacts(self) -> None:
+        """If agent code saved datasets/models/plots in workspace root instead of subdirs, mirror/move cleanly."""
+        ext_map = {
+            ".parquet": self.data_dir,
+            ".csv": self.data_dir,
+            ".tsv": self.data_dir,
+            ".xlsx": self.data_dir,
+            ".joblib": self.models_dir,
+            ".png": self.plots_dir,
+            ".jpg": self.plots_dir,
+        }
+        for p in self.workspace_dir.iterdir():
+            if not p.is_file() or p.name.startswith("."):
+                continue
+            target_dir = ext_map.get(p.suffix.lower())
+            if target_dir is not None:
+                dest = target_dir / p.name
+                shutil.copy2(p, dest)
+
+    def run(self, code: str, timeout: Optional[int] = None) -> Dict[str, Any]:
+        """Execute Python code inside the persistent session worker with timeout and artifact diffing."""
+        eff_timeout = timeout or self.timeout
+        with self._lock:
+            before = self._snapshot_artifacts()
+            proc = self._ensure_worker()
+            assert proc.stdin is not None and proc.stdout is not None
+
+            try:
+                proc.stdin.write(json.dumps({"code": code}) + "\n")
+                proc.stdin.flush()
+            except BrokenPipeError:
+                self._kill_worker()
+                proc = self._ensure_worker()
+                assert proc.stdin is not None and proc.stdout is not None
+                proc.stdin.write(json.dumps({"code": code}) + "\n")
+                proc.stdin.flush()
+
+            deadline = time.monotonic() + eff_timeout
+            line = ""
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._kill_worker()
+                    return {
+                        "ok": False,
+                        "output": "",
+                        "error": f"Execution timed out after {eff_timeout}s. Worker was reset; optimize or subsample heavy operations.",
+                        "variables": {},
+                        "new_plots": [],
+                        "new_datasets": [],
+                        "new_models": [],
+                        "duration_ms": eff_timeout * 1000,
+                    }
+
+                ready, _, _ = select.select([proc.stdout], [], [], min(remaining, 0.5))
+                if ready:
+                    line = proc.stdout.readline()
+                    break
+                if proc.poll() is not None:
+                    err_tail = proc.stderr.read() if proc.stderr else "Worker exited unexpectedly."
+                    self._kill_worker()
+                    return {
+                        "ok": False,
+                        "output": "",
+                        "error": truncate_stderr(f"Sandbox worker crashed: {err_tail}"),
+                        "variables": {},
+                        "new_plots": [],
+                        "new_datasets": [],
+                        "new_models": [],
+                        "duration_ms": 0,
+                    }
+
+            if not line:
+                err_tail = proc.stderr.read() if proc.stderr else "Empty worker response."
+                self._kill_worker()
+                return {
+                    "ok": False,
+                    "output": "",
+                    "error": truncate_stderr(f"Sandbox worker terminated: {err_tail}"),
+                    "variables": {},
+                    "new_plots": [],
+                    "new_datasets": [],
+                    "new_models": [],
+                    "duration_ms": 0,
+                }
+
+            payload = json.loads(line)
+            self._organize_root_artifacts()
+            after = self._snapshot_artifacts()
+
+            new_plots = sorted([f for f, mt in after["plots"].items() if before["plots"].get(f) != mt])
+            new_datasets = sorted([f for f, mt in after["data"].items() if before["data"].get(f) != mt])
+            new_models = sorted([f for f, mt in after["models"].items() if before["models"].get(f) != mt])
+
+            self.variables = payload.get("variables", {})
+            ok = bool(payload.get("ok"))
+            stdout_str = truncate_stdout(payload.get("stdout", ""))
+            stderr_str = truncate_stderr(payload.get("stderr", ""))
+
+            return {
+                "ok": ok,
+                "output": stdout_str,
+                "error": None if ok else (stderr_str or "Execution failed with unknown error."),
+                "stderr_warnings": stderr_str if ok and stderr_str else None,
+                "variables": self.variables,
+                "new_plots": new_plots,
+                "new_datasets": new_datasets,
+                "new_models": new_models,
+                "duration_ms": payload.get("duration_ms", 0),
+            }
+
+    def close(self) -> None:
+        with self._lock:
+            self._kill_worker()
+
+
+class SandboxManager:
+    """Thread-safe registry managing per-session sandboxes with bounded concurrency for 8 GB RAM."""
+
+    def __init__(self, max_sessions: int = 6):
+        self._sessions: Dict[str, SessionSandbox] = {}
+        self._last_used: Dict[str, float] = {}
+        self._max_sessions = max_sessions
+        self._lock = threading.Lock()
+
+    def get(self, thread_id: str, base_dir: Optional[Path] = None) -> SessionSandbox:
+        key = sanitize_thread_id(thread_id)
+        with self._lock:
+            if key in self._sessions:
+                self._last_used[key] = time.monotonic()
+                return self._sessions[key]
+
+            # Evict oldest idle worker process (files on disk remain intact!)
+            if len(self._sessions) >= self._max_sessions:
+                oldest_key = min(self._last_used, key=self._last_used.get)
+                self._sessions[oldest_key].close()
+                del self._sessions[oldest_key]
+                del self._last_used[oldest_key]
+
+            sb = SessionSandbox(thread_id=key, base_dir=base_dir)
+            self._sessions[key] = sb
+            self._last_used[key] = time.monotonic()
+            return sb
+
+    def close_all(self) -> None:
+        with self._lock:
+            for sb in self._sessions.values():
+                sb.close()
+            self._sessions.clear()
+            self._last_used.clear()
+
+
+sandbox_manager = SandboxManager()
+
+
+# Backward-compatible lightweight wrapper so legacy imports don't break
 class DockerREPL:
-    """A secure execution sandbox using robust native subprocesses."""
-    
-    def __init__(self, sandbox_dir: str = "sandbox", image_name: str = "python-data-sandbox:latest"):
-        self.sandbox_dir = os.path.abspath(sandbox_dir)
-        os.makedirs(self.sandbox_dir, exist_ok=True)
+    """Backward-compatible wrapper around SessionSandbox."""
 
-    def _truncate_error(self, raw_error: str, max_lines: int = 15) -> str:
-        """Truncates massive stack traces to prevent LLM context window bloat."""
-        lines = raw_error.strip().split('\n')
-        if len(lines) <= max_lines:
-            return raw_error
-        
-        truncated = lines[:2] + ["\n... [TRUNCATED MASSIVE TRACEBACK] ...\n"] + lines[-(max_lines - 2):]
-        return "\n".join(truncated)
+    def __init__(self, sandbox_dir: str = "workspaces", image_name: str = ""):
+        self._sb = SessionSandbox(thread_id="default", base_dir=Path(sandbox_dir))
 
     def run(self, code: str) -> Dict[str, Any]:
-        """Writes code to a temp file, runs it securely via subprocess, and captures output."""
-        script_id = uuid.uuid4().hex[:8]
-        script_filename = f"temp_script_{script_id}.py"
-        script_path = os.path.join(self.sandbox_dir, script_filename)
-        
-        with open(script_path, "w") as f:
-            f.write(code)
-            
-        try:
-            # Run the Python script natively. (Stable and guaranteed to run inside FastAPI container)
-            result = subprocess.run(
-                ["python", script_path],
-                capture_output=True,
-                text=True,
-                timeout=60 # Security: Prevent infinite loops
-            )
-            
-            if result.returncode != 0:
-                return {"output": "", "error": self._truncate_error(result.stderr)}
-                
-            return {"output": result.stdout, "error": None}
-            
-        except subprocess.TimeoutExpired:
-            return {"output": "", "error": "Execution timed out after 60 seconds."}
-        except Exception as e:
-            return {"output": "", "error": f"Unexpected sandbox error: {str(e)}"}
-        finally:
-            if os.path.exists(script_path):
-                os.remove(script_path)
+        res = self._sb.run(code)
+        return {"output": res["output"], "error": res["error"]}
