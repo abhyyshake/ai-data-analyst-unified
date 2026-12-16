@@ -139,7 +139,7 @@ description: Lead-time forecasting, stockout asymmetry, and supplier delay diagn
 
 ### 1. Install Dependencies
 ```bash
-git clone https://github.com/kapoor-abhi/ai-data-analyst-unified.git
+git clone https://github.com/abhyyshake/ai-data-analyst-unified.git
 cd ai-data-analyst-unified
 
 python3.11 -m venv .venv
