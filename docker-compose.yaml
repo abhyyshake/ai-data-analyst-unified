@@ -1,30 +1,30 @@
 services:
   postgres_db:
     image: postgres:15-alpine
-    container_name: ai_postgres
+    container_name: maya_postgres
     restart: always
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: password
-      POSTGRES_DB: postgres
+      POSTGRES_DB: maya
     ports:
       - "5433:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
 
-  web_app:
+  maya_app:
     build: .
-    container_name: ai_fastapi
+    container_name: maya_api
     restart: always
     ports:
       - "8000:8000"
     volumes:
       - ./workspaces:/code/workspaces
     environment:
-      - DATABASE_URL=postgresql://postgres:password@postgres_db:5432/postgres
+      - DATABASE_URL=postgresql://postgres:password@postgres_db:5432/maya
       - LLM_PROVIDER=${LLM_PROVIDER:-ollama}
       - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
-      - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen3:4b}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen3:4b-instruct-2507-q4_K_M}
     env_file:
       - .env
     depends_on:

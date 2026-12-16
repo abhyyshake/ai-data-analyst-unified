@@ -580,6 +580,16 @@ def compare_models_cv(
             "HistGradientBoosting": (False, HistGradientBoostingClassifier(max_iter=200, max_depth=6, learning_rate=0.06, class_weight=cw, random_state=random_state)),
             "ExtraTrees": (False, ExtraTreesClassifier(n_estimators=200, max_depth=12, min_samples_leaf=3, class_weight=cw, random_state=random_state, n_jobs=-1)),
         }
+        try:
+            import xgboost as xgb
+            candidates["XGBoost"] = (False, xgb.XGBClassifier(n_estimators=200, max_depth=6, learning_rate=0.06, random_state=random_state, verbosity=0, eval_metric="logloss"))
+        except ImportError:
+            pass
+        try:
+            import lightgbm as lgb
+            candidates["LightGBM"] = (False, lgb.LGBMClassifier(n_estimators=200, max_depth=6, learning_rate=0.06, class_weight=cw, random_state=random_state, verbose=-1))
+        except ImportError:
+            pass
         scoring = (
             {"roc_auc": "roc_auc", "pr_auc": "average_precision", "neg_log_loss": "neg_log_loss"}
             if is_binary
@@ -594,6 +604,16 @@ def compare_models_cv(
             "HistGradientBoosting": (False, HistGradientBoostingRegressor(max_iter=200, max_depth=6, learning_rate=0.06, random_state=random_state)),
             "ExtraTrees": (False, ExtraTreesRegressor(n_estimators=200, max_depth=12, min_samples_leaf=3, random_state=random_state, n_jobs=-1)),
         }
+        try:
+            import xgboost as xgb
+            candidates["XGBoost"] = (False, xgb.XGBRegressor(n_estimators=200, max_depth=6, learning_rate=0.06, random_state=random_state, verbosity=0))
+        except ImportError:
+            pass
+        try:
+            import lightgbm as lgb
+            candidates["LightGBM"] = (False, lgb.LGBMRegressor(n_estimators=200, max_depth=6, learning_rate=0.06, random_state=random_state, verbose=-1))
+        except ImportError:
+            pass
         scoring = {"rmse": "neg_root_mean_squared_error", "mae": "neg_mean_absolute_error", "r2": "r2"}
         primary_col = "rmse"
 
@@ -1118,9 +1138,26 @@ def evaluate_and_save_diagnostics(
     card_file = models_p / f"{model_name}_card.md"
     card_file.write_text("\n".join(card_lines), encoding="utf-8")
 
+    # Structured JSON report for Maya's Model Dashboard & GET /model-report API
+    report_payload = {
+        "model_name": model_name,
+        "model_type": type(model).__name__,
+        "task": task,
+        "model_path": f"models/{model_file.name}",
+        "model_card": f"models/{card_file.name}",
+        "expected_features": [str(c) for c in X_test.columns],
+        "holdout_metrics": metrics,
+        "feature_importance": {fname: float(fval) for fname, fval in top_features[:12]},
+        "plots": [f"plots/{p}" for p in plot_files],
+        "metadata": metadata or {},
+    }
+    report_file = models_p / f"{model_name}_report.json"
+    report_file.write_text(json.dumps(report_payload, indent=2, default=str), encoding="utf-8")
+
     return {
         "model_path": f"models/{model_file.name}",
         "model_card": f"models/{card_file.name}",
+        "model_report": f"models/{report_file.name}",
         "plots": [f"plots/{p}" for p in plot_files],
         "holdout_metrics": metrics,
         "top_features": top_features[:8],
@@ -1461,3 +1498,305 @@ class FeatureExperimentTracker:
 
     def summary_table(self) -> pd.DataFrame:
         return pd.DataFrame(self.experiments)
+
+
+# ---------------------------------------------------------------------------
+# 9. Smart Ingestion & Forensic Data Quality Diagnostics
+#    (Encoding/Mojibake, Cross-Column Logic, Fuzzy Typos, Temporal Drift, VIF, Sparsity)
+# ---------------------------------------------------------------------------
+
+def smart_read_csv(
+    path: str | Path,
+    downcast_large: bool = True,
+    large_row_threshold: int = 50_000,
+) -> pd.DataFrame:
+    """Auto-detect encoding (utf-8/latin-1/iso-8859-1/cp1252) & delimiter (, ; \\t |) and
+    optionally downcast numerics/low-cardinality objects on large datasets (>50k rows)."""
+    p = Path(path)
+    df: Optional[pd.DataFrame] = None
+    for enc in ("utf-8", "utf-8-sig", "latin-1", "iso-8859-1", "cp1252"):
+        try:
+            with open(p, "r", encoding=enc, errors="strict") as fh:
+                sample = fh.read(4096)
+            counts = {sep: sample.count(sep) for sep in (",", ";", "\t", "|")}
+            best_sep = max(counts, key=counts.get)
+            if counts[best_sep] == 0:
+                best_sep = ","
+            cand = pd.read_csv(p, sep=best_sep, encoding=enc, low_memory=False)
+            if len(cand.columns) > 1 or len(cand) > 0:
+                df = cand
+                break
+        except Exception:
+            continue
+    if df is None:
+        df = pd.read_csv(p, low_memory=False)
+
+    if downcast_large and len(df) > large_row_threshold:
+        for col in df.select_dtypes(include=["int64"]).columns:
+            df[col] = pd.to_numeric(df[col], downcast="integer")
+        for col in df.select_dtypes(include=["float64"]).columns:
+            df[col] = pd.to_numeric(df[col], downcast="float")
+        for col in df.select_dtypes(include=["object"]).columns:
+            if df[col].nunique(dropna=True) / max(len(df), 1) < 0.25:
+                df[col] = df[col].astype("category")
+    return df
+
+
+def detect_encoding_issues(df: pd.DataFrame) -> Dict[str, List[str]]:
+    """Scan string columns for mojibake (UTF-8 decoded as latin-1), null bytes, BOM/RTL
+    markers, zero-width invisible characters, and non-ASCII text counts."""
+    findings: Dict[str, List[str]] = {}
+    for col in df.select_dtypes(include=["object", "string", "category"]).columns:
+        s = df[col].dropna().astype(str)
+        if len(s) == 0:
+            continue
+        issues: List[str] = []
+        if s.str.contains(r"â€|Ã|â‚¬|Â", regex=True, na=False).any():
+            issues.append("likely_mojibake_utf8_as_latin1")
+        if s.str.contains("\x00", regex=False, na=False).any():
+            issues.append("embedded_null_bytes")
+        if s.str.contains(r"[\u200e\u200f\ufeff\u202a-\u202e]", regex=True, na=False).any():
+            issues.append("bom_or_rtl_directionality_markers")
+        if s.str.contains(r"[\u200b\u200c\u200d\u2060]", regex=True, na=False).any():
+            issues.append("zero_width_invisible_chars")
+        non_ascii = int(s.apply(lambda x: any(ord(ch) > 127 for ch in x)).sum())
+        if non_ascii:
+            issues.append(f"non_ascii_rows:{non_ascii}")
+        if issues:
+            findings[str(col)] = issues
+    return findings
+
+
+def check_cross_column_consistency(df: pd.DataFrame) -> Dict[str, Any]:
+    """Detect logical contradictions across column pairs/triangles:
+      - end/ship/close date earlier than start/order/created date
+      - revenue - cost != profit financial inconsistencies
+      - age vs date-of-birth mismatches (>2 years)
+    """
+    issues: List[Dict[str, Any]] = []
+    cols = list(df.columns)
+
+    start_cols = [c for c in cols if any(k in str(c).lower() for k in ("start", "begin", "open", "order_date", "created", "signup"))]
+    end_cols = [c for c in cols if any(k in str(c).lower() for k in ("end", "finish", "close", "ship_date", "expir", "cancel"))]
+    for sc in start_cols:
+        for ec in end_cols:
+            if sc == ec:
+                continue
+            try:
+                s_dt = pd.to_datetime(df[sc], errors="coerce")
+                e_dt = pd.to_datetime(df[ec], errors="coerce")
+                valid = s_dt.notna() & e_dt.notna()
+                bad = int((e_dt[valid] < s_dt[valid]).sum())
+                if bad > 0:
+                    issues.append({"type": "date_order_violation", "start_col": str(sc), "end_col": str(ec), "count": bad})
+            except Exception:
+                pass
+
+    rev_cols = [c for c in cols if any(k in str(c).lower() for k in ("revenue", "sales", "gross")) and pd.api.types.is_numeric_dtype(df[c])]
+    cost_cols = [c for c in cols if any(k in str(c).lower() for k in ("cost", "expense", "cogs")) and pd.api.types.is_numeric_dtype(df[c])]
+    prof_cols = [c for c in cols if any(k in str(c).lower() for k in ("profit", "net_income")) and pd.api.types.is_numeric_dtype(df[c])]
+    for r in rev_cols:
+        for c in cost_cols:
+            for p in prof_cols:
+                if len({r, c, p}) < 3:
+                    continue
+                valid = df[[r, c, p]].dropna()
+                if len(valid) < 5:
+                    continue
+                implied = valid[r] - valid[c]
+                tol = np.maximum(1.0, valid[r].abs() * 0.02)
+                bad = int(((implied - valid[p]).abs() > tol).sum())
+                if bad > max(1, int(len(valid) * 0.02)):
+                    issues.append({"type": "financial_triangle_mismatch", "revenue": str(r), "cost": str(c), "profit": str(p), "mismatch_rows": bad})
+
+    age_cols = [c for c in cols if "age" in str(c).lower() and pd.api.types.is_numeric_dtype(df[c])]
+    dob_cols = [c for c in cols if any(k in str(c).lower() for k in ("birth", "dob", "born"))]
+    for ac in age_cols:
+        for dc in dob_cols:
+            try:
+                dob = pd.to_datetime(df[dc], errors="coerce")
+                implied_age = (pd.Timestamp.now() - dob).dt.days / 365.25
+                valid = df[ac].notna() & implied_age.notna()
+                bad = int(((df.loc[valid, ac] - implied_age[valid]).abs() > 2.5).sum())
+                if bad > 0:
+                    issues.append({"type": "age_dob_mismatch", "age_col": str(ac), "dob_col": str(dc), "mismatch_rows": bad})
+            except Exception:
+                pass
+
+    return {"cross_column_issues": issues, "total_issues": len(issues)}
+
+
+def detect_fuzzy_duplicates(
+    df: pd.DataFrame,
+    col: str,
+    threshold: int = 88,
+    max_unique: int = 500,
+) -> Dict[str, Any]:
+    """Identify near-duplicate string category typos via SequenceMatcher (e.g., 'California' vs 'Californa')."""
+    from difflib import SequenceMatcher
+
+    if col not in df.columns:
+        return {"error": f"Column '{col}' not found."}
+    s = df[col].dropna().astype(str).str.strip()
+    vc = s.value_counts()
+    vals = list(vc.index[:max_unique])
+    thresh = float(threshold) / 100.0
+
+    pairs: List[Dict[str, Any]] = []
+    for i in range(len(vals)):
+        a = vals[i]
+        a_low = a.lower()
+        for j in range(i + 1, len(vals)):
+            b = vals[j]
+            b_low = b.lower()
+            if a_low == b_low:
+                sim = 1.0
+            elif abs(len(a_low) - len(b_low)) > max(3, int(max(len(a_low), len(b_low)) * (1.0 - thresh)) + 1):
+                continue
+            else:
+                sim = SequenceMatcher(None, a_low, b_low).ratio()
+            if sim >= thresh:
+                pairs.append(
+                    {
+                        "value_a": a,
+                        "value_b": b,
+                        "similarity_pct": round(sim * 100.0, 1),
+                        "count_a": int(vc[a]),
+                        "count_b": int(vc[b]),
+                    }
+                )
+    pairs.sort(key=lambda x: -x["similarity_pct"])
+    return {"column": col, "threshold_pct": threshold, "candidate_pairs": pairs[:30]}
+
+
+def analyze_temporal_issues(df: pd.DataFrame, datetime_col: str) -> Dict[str, Any]:
+    """Audit temporal data for irregular gaps (>5x median), timezone consistency, seasonality CV,
+    chronological 80/20 split cutoff, and Q1-vs-Q4 KS-test covariate drift."""
+    if datetime_col not in df.columns:
+        return {"error": f"Column '{datetime_col}' not found."}
+
+    ts = pd.to_datetime(df[datetime_col], errors="coerce")
+    valid = ts.dropna().sort_values()
+    if len(valid) < 8:
+        return {"error": f"Fewer than 8 valid timestamps in '{datetime_col}'."}
+
+    diffs = valid.diff().dropna()
+    pos_diffs = diffs[diffs > pd.Timedelta(0)]
+    median_gap = pos_diffs.median() if len(pos_diffs) else pd.Timedelta(0)
+    max_gap = diffs.max() if len(diffs) else pd.Timedelta(0)
+    large_gaps = int((diffs > median_gap * 5).sum()) if median_gap > pd.Timedelta(0) else 0
+
+    month_counts = valid.dt.month.value_counts().sort_index()
+    month_cv = float(month_counts.std() / max(month_counts.mean(), 1e-6)) if len(month_counts) > 1 else 0.0
+
+    # Q1 vs Q4 covariate drift via 2-sample KS test
+    from scipy.stats import ks_2samp
+
+    order_idx = ts.dropna().sort_values().index
+    df_sorted = df.loc[order_idx].reset_index(drop=True)
+    n = len(df_sorted)
+    q1_df = df_sorted.iloc[: max(1, n // 4)]
+    q4_df = df_sorted.iloc[max(1, 3 * n // 4) :]
+    drift: Dict[str, Any] = {}
+    for col in df_sorted.select_dtypes(include=[np.number]).columns:
+        s1 = q1_df[col].dropna()
+        s4 = q4_df[col].dropna()
+        if len(s1) >= 8 and len(s4) >= 8:
+            try:
+                ks_s, ks_p = ks_2samp(s1.to_numpy(dtype=float), s4.to_numpy(dtype=float))
+                if ks_p < 0.05:
+                    drift[str(col)] = {
+                        "ks_statistic": round(float(ks_s), 3),
+                        "p_value": round(float(ks_p), 5),
+                        "mean_q1": round(float(s1.mean()), 3),
+                        "mean_q4": round(float(s4.mean()), 3),
+                    }
+            except Exception:
+                pass
+
+    return {
+        "datetime_col": datetime_col,
+        "valid_timestamps": int(len(valid)),
+        "unparseable_count": int(ts.isna().sum()),
+        "min": str(valid.iloc[0]),
+        "max": str(valid.iloc[-1]),
+        "span_days": int((valid.iloc[-1] - valid.iloc[0]).days),
+        "timezone_aware": bool(valid.dt.tz is not None),
+        "median_interval": str(median_gap),
+        "max_gap": str(max_gap),
+        "large_gaps_gt_5x_median": large_gaps,
+        "monthly_seasonality_cv": round(month_cv, 3),
+        "recommended_chronological_split_80pct": str(valid.quantile(0.8)),
+        "covariate_drift_q1_vs_q4": drift,
+    }
+
+
+def check_multicollinearity(df: pd.DataFrame, vif_threshold: float = 5.0) -> Dict[str, Any]:
+    """Compute exact Variance Inflation Factors (VIF, with intercept) and |corr| > 0.7 pairs."""
+    num = df.select_dtypes(include=[np.number]).dropna(axis=1, how="all").dropna()
+    if num.shape[1] < 2:
+        return {"note": "Fewer than 2 numeric columns — VIF not applicable.", "vif_scores": {}, "high_vif_columns": {}}
+    if len(num) < num.shape[1] + 2:
+        return {"note": "Not enough complete rows to compute VIF.", "vif_scores": {}, "high_vif_columns": {}}
+
+    X = num.to_numpy(dtype=float)
+    cols = [str(c) for c in num.columns]
+    vif_scores: Dict[str, float] = {}
+    for i, col in enumerate(cols):
+        y_i = X[:, i]
+        var_y = float(np.var(y_i))
+        if var_y <= 1e-12:
+            vif_scores[col] = float("inf")
+            continue
+        others = np.delete(X, i, axis=1)
+        design = np.column_stack([np.ones(len(y_i)), others])
+        coef, *_ = np.linalg.lstsq(design, y_i, rcond=None)
+        resid_var = float(np.var(y_i - design @ coef))
+        r2 = max(0.0, min(1.0, 1.0 - resid_var / var_y))
+        vif_scores[col] = round(1.0 / (1.0 - r2), 2) if r2 < 0.99999 else 9999.0
+
+    high_vif = {c: v for c, v in vif_scores.items() if v > vif_threshold}
+    corr = num.corr().abs()
+    high_corr: List[Dict[str, Any]] = []
+    for i in range(len(cols)):
+        for j in range(i + 1, len(cols)):
+            c_val = corr.iloc[i, j]
+            if not np.isnan(c_val) and c_val > 0.7:
+                high_corr.append({"col_a": cols[i], "col_b": cols[j], "abs_corr": round(float(c_val), 3)})
+    high_corr.sort(key=lambda x: -x["abs_corr"])
+    return {
+        "vif_scores": vif_scores,
+        "high_vif_columns": high_vif,
+        "high_correlation_pairs_gt_07": high_corr[:20],
+    }
+
+
+def analyze_sparsity(df: pd.DataFrame, col_threshold_pct: float = 70.0) -> Dict[str, Any]:
+    """Measure overall and per-column zero + null sparsity to distinguish sparse features from missing data."""
+    total_cells = max(1, df.shape[0] * df.shape[1])
+    total_nulls = int(df.isna().sum().sum())
+    total_zeros = 0
+    sparse_cols: Dict[str, Any] = {}
+
+    for col in df.columns:
+        s = df[col]
+        n_total = max(1, len(s))
+        n_null = int(s.isna().sum())
+        n_zero = int((s == 0).sum()) if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s) else 0
+        total_zeros += n_zero
+        sparse_pct = round((n_zero + n_null) / n_total * 100.0, 1)
+        if sparse_pct >= col_threshold_pct:
+            uniq = set(s.dropna().unique().tolist())
+            sparse_cols[str(col)] = {
+                "zero_pct": round(n_zero / n_total * 100.0, 1),
+                "null_pct": round(n_null / n_total * 100.0, 1),
+                "sparse_pct": sparse_pct,
+                "is_binary_01": uniq.issubset({0, 1, 0.0, 1.0, False, True}),
+            }
+
+    return {
+        "overall_sparsity_pct": round((total_zeros + total_nulls) / total_cells * 100.0, 1),
+        "total_nulls": total_nulls,
+        "total_zeros": total_zeros,
+        "sparse_columns": sparse_cols,
+    }

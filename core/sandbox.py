@@ -6,6 +6,7 @@ read-only raw storage, automatic artifact tracking, and context-safe output trun
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import select
@@ -13,13 +14,62 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+logger = logging.getLogger(__name__)
+
 WORKSPACES_ROOT = Path(os.getenv("WORKSPACES_DIR", "workspaces")).resolve()
 WORKER_SCRIPT = Path(__file__).resolve().parent / "repl_worker.py"
+MAX_WORKSPACE_MB = float(os.getenv("MAX_WORKSPACE_MB", "500"))
+WORKSPACE_TTL_HOURS = float(os.getenv("WORKSPACE_TTL_HOURS", "24"))
+SANDBOX_DOCKER = os.getenv("SANDBOX_DOCKER", "").lower() in ("1", "true", "yes")
+SANDBOX_DOCKER_IMAGE = os.getenv("SANDBOX_DOCKER_IMAGE", "maya-sandbox:latest")
+SANDBOX_MEM_LIMIT = os.getenv("SANDBOX_MEM_LIMIT", "2g")
+
+
+class QuotaExceededError(Exception):
+    """Raised when a session workspace exceeds its configured disk quota."""
+
+
+def _rmtree_readonly_safe(path: Path) -> None:
+    """Safely remove a workspace directory containing chmod-0444 read-only raw/ files."""
+    if not path.exists():
+        return
+    for p in path.rglob("*"):
+        try:
+            if p.is_file() or p.is_dir():
+                os.chmod(p, stat.S_IRUSR | stat.S_IWUSR | (stat.S_IXUSR if p.is_dir() else 0))
+        except Exception:
+            pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def cleanup_stale_workspaces(
+    base_dir: Optional[Path] = None,
+    ttl_hours: Optional[float] = None,
+) -> List[str]:
+    """Evict session workspace folders whose files are all older than `ttl_hours`."""
+    root = Path(base_dir).resolve() if base_dir else WORKSPACES_ROOT
+    ttl = WORKSPACE_TTL_HOURS if ttl_hours is None else float(ttl_hours)
+    if not root.exists() or ttl <= 0:
+        return []
+
+    cutoff = time.time() - ttl * 3600.0
+    evicted: List[str] = []
+    for child in root.iterdir():
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        files = [f for f in child.rglob("*") if f.is_file()]
+        latest_mtime = max((f.stat().st_mtime for f in files), default=child.stat().st_mtime)
+        if latest_mtime < cutoff:
+            _rmtree_readonly_safe(child)
+            evicted.append(child.name)
+            logger.info("Evicted stale workspace '%s' (TTL=%sh).", child.name, ttl)
+    return evicted
 
 
 def sanitize_thread_id(thread_id: str) -> str:
@@ -73,9 +123,37 @@ class SessionSandbox:
         self._proc: Optional[subprocess.Popen] = None
         self._lock = threading.Lock()
         self.variables: Dict[str, str] = {}
+        self.use_docker = SANDBOX_DOCKER and self._docker_ready()
+
+    @staticmethod
+    def _docker_ready() -> bool:
+        try:
+            r = subprocess.run(["docker", "info"], capture_output=True, timeout=4)
+            return r.returncode == 0
+        except Exception:
+            return False
+
+    def storage_mb(self) -> float:
+        """Compute total disk footprint of this session workspace in megabytes."""
+        if not self.workspace_dir.exists():
+            return 0.0
+        total = sum(f.stat().st_size for f in self.workspace_dir.rglob("*") if f.is_file())
+        return round(total / 1_048_576.0, 4)
+
+    def check_quota(self, max_mb: Optional[float] = None) -> float:
+        """Verify workspace usage is within quota; raise QuotaExceededError otherwise."""
+        limit = MAX_WORKSPACE_MB if max_mb is None else float(max_mb)
+        total_bytes = sum(f.stat().st_size for f in self.workspace_dir.rglob("*") if f.is_file()) if self.workspace_dir.exists() else 0
+        exact_mb = total_bytes / 1_048_576.0
+        if exact_mb > limit:
+            raise QuotaExceededError(
+                f"Workspace quota exceeded ({exact_mb:.3f} MB / {limit:g} MB). Reset session or remove large files."
+            )
+        return round(exact_mb, 4)
 
     def register_raw_file(self, src_path: str | Path, dest_name: Optional[str] = None) -> Path:
         """Copy an uploaded file into the read-only raw/ directory of this session."""
+        self.check_quota()
         src = Path(src_path)
         name = Path(dest_name or src.name).name
         dest = self.raw_dir / name
@@ -84,6 +162,7 @@ class SessionSandbox:
         shutil.copy2(src, dest)
         # Mark read-only so agent code can never mutate raw user data
         os.chmod(dest, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+        self.check_quota()
         return dest
 
     def _build_sanitized_env(self) -> Dict[str, str]:
@@ -187,10 +266,69 @@ class SessionSandbox:
                 dest = target_dir / p.name
                 shutil.copy2(p, dest)
 
+    def _run_docker_once(self, code: str, timeout: int) -> Dict[str, Any]:
+        """Optional hardened container execution (`SANDBOX_DOCKER=true`): --network none,
+        memory/CPU limits, and read-only raw/ mount."""
+        t0 = time.monotonic()
+        before = self._snapshot_artifacts()
+        tmp_dir = self.workspace_dir / ".tmp"
+        tmp_dir.mkdir(exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", suffix=".py", dir=tmp_dir, delete=False, encoding="utf-8") as fh:
+            preamble = (
+                "import os\n"
+                "os.environ.setdefault('MPLBACKEND', 'Agg')\n"
+                "RAW_DIR = '/workspace/raw'\n"
+                "DATA_DIR = '/workspace/data'\n"
+                "MODELS_DIR = '/workspace/models'\n"
+                "PLOTS_DIR = '/workspace/plots'\n"
+                "REPORTS_DIR = '/workspace/reports'\n"
+            )
+            fh.write(preamble + code)
+            script_path = Path(fh.name)
+
+        cmd = [
+            "docker", "run", "--rm",
+            "--network", "none",
+            "--memory", SANDBOX_MEM_LIMIT,
+            "--cpus", "2",
+            "-v", f"{self.workspace_dir}:/workspace",
+            "-v", f"{self.raw_dir}:/workspace/raw:ro",
+            "--workdir", "/workspace",
+            SANDBOX_DOCKER_IMAGE,
+            "python", f".tmp/{script_path.name}",
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            ok = proc.returncode == 0
+            out = truncate_stdout(proc.stdout or "")
+            err = truncate_stderr(proc.stderr or "")
+        except subprocess.TimeoutExpired:
+            ok, out, err = False, "", f"Docker sandbox timed out after {timeout}s."
+        except Exception as exc:
+            ok, out, err = False, "", f"Docker sandbox error: {exc}"
+        finally:
+            script_path.unlink(missing_ok=True)
+
+        self._organize_root_artifacts()
+        after = self._snapshot_artifacts()
+        return {
+            "ok": ok,
+            "output": out,
+            "error": None if ok else (err or "Docker execution failed."),
+            "stderr_warnings": err if ok and err else None,
+            "variables": self.variables,
+            "new_plots": sorted([f for f, mt in after["plots"].items() if before["plots"].get(f) != mt]),
+            "new_datasets": sorted([f for f, mt in after["data"].items() if before["data"].get(f) != mt]),
+            "new_models": sorted([f for f, mt in after["models"].items() if before["models"].get(f) != mt]),
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+        }
+
     def run(self, code: str, timeout: Optional[int] = None) -> Dict[str, Any]:
-        """Execute Python code inside the persistent session worker with timeout and artifact diffing."""
+        """Execute Python code inside the persistent session worker (or Docker when enabled)."""
         eff_timeout = timeout or self.timeout
         with self._lock:
+            if self.use_docker:
+                return self._run_docker_once(code, eff_timeout)
             before = self._snapshot_artifacts()
             proc = self._ensure_worker()
             assert proc.stdin is not None and proc.stdout is not None
@@ -283,6 +421,12 @@ class SessionSandbox:
         with self._lock:
             self._kill_worker()
 
+    def delete_workspace(self) -> None:
+        """Close worker and wipe all files for this session cleanly."""
+        with self._lock:
+            self._kill_worker()
+            _rmtree_readonly_safe(self.workspace_dir)
+
 
 class SandboxManager:
     """Thread-safe registry managing per-session sandboxes with bounded concurrency for 8 GB RAM."""
@@ -311,6 +455,18 @@ class SandboxManager:
             self._sessions[key] = sb
             self._last_used[key] = time.monotonic()
             return sb
+
+    def reset_session(self, thread_id: str, base_dir: Optional[Path] = None) -> None:
+        """Terminate worker and wipe all disk artifacts for a session."""
+        key = sanitize_thread_id(thread_id)
+        with self._lock:
+            sb = self._sessions.pop(key, None)
+            self._last_used.pop(key, None)
+        if sb is not None:
+            sb.delete_workspace()
+        else:
+            root = Path(base_dir).resolve() if base_dir else WORKSPACES_ROOT
+            _rmtree_readonly_safe(root / key)
 
     def close_all(self) -> None:
         with self._lock:

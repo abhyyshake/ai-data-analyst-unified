@@ -16,18 +16,25 @@ from fastapi.testclient import TestClient
 from core.ml_toolkit import (
     BayesianThresholdPipeline,
     FeatureExperimentTracker,
+    analyze_sparsity,
+    analyze_temporal_issues,
     audit_cleaning_diff,
     build_preprocessor,
     calibrate_and_optimize_threshold,
+    check_cross_column_consistency,
     check_leakage_risks,
+    check_multicollinearity,
     check_split_integrity,
     compare_models_cv,
     compute_bayes_threshold,
     compute_expected_cost,
     deep_data_audit,
+    detect_encoding_issues,
+    detect_fuzzy_duplicates,
     diagnose_missingness,
     evaluate_and_save_diagnostics,
     predict_by_expected_value,
+    smart_read_csv,
     target_shuffle_leakage_test,
     threshold_sensitivity_table,
 )
@@ -392,5 +399,66 @@ def test_multiclass_pipeline_categorical_mar_text_tfidf_and_leakage_proof(tmp_pa
     assert si["clean"] is False
     assert any("TEMPORAL_LEAKAGE" in i for i in si["issues"])
     assert any("GROUP_LEAKAGE" in i for i in si["issues"])
+
+
+def test_forensic_diagnostics_encoding_consistency_fuzzy_temporal_vif_sparsity_and_smart_csv(tmp_path: Path):
+    # 1. smart_read_csv handles latin-1 semicolon CSV cleanly
+    semi = tmp_path / "latin_semi.csv"
+    semi.write_bytes("city;amount\nM\xfcnchen;120.5\nZ\xfcrich;85.0\n".encode("latin-1"))
+    loaded = smart_read_csv(semi)
+    assert list(loaded.columns) == ["city", "amount"]
+    assert len(loaded) == 2
+
+    # 2. detect_encoding_issues catches mojibake, null bytes, and zero-width chars
+    enc_df = pd.DataFrame({
+        "name": ["CafÃ©", "good\x00val", "zero\u200bwidth"],
+        "clean": ["alpha", "beta", "gamma"],
+    })
+    enc = detect_encoding_issues(enc_df)
+    assert "name" in enc and "clean" not in enc
+    assert "likely_mojibake_utf8_as_latin1" in enc["name"]
+    assert "embedded_null_bytes" in enc["name"]
+    assert "zero_width_invisible_chars" in enc["name"]
+
+    # 3. check_cross_column_consistency catches end < start & revenue - cost != profit
+    cons_df = pd.DataFrame({
+        "order_date": ["2026-01-10", "2026-01-15", "2026-01-20", "2026-01-25", "2026-01-30"],
+        "ship_date": ["2026-01-05", "2026-01-18", "2026-01-19", "2026-01-28", "2026-02-01"],
+        "revenue": [100.0, 200.0, 300.0, 400.0, 500.0],
+        "cost": [60.0, 100.0, 150.0, 200.0, 250.0],
+        "profit": [40.0, 500.0, 150.0, -900.0, 250.0],
+    })
+    cons = check_cross_column_consistency(cons_df)
+    types = {it["type"] for it in cons["cross_column_issues"]}
+    assert "date_order_violation" in types
+    assert "financial_triangle_mismatch" in types
+
+    # 4. detect_fuzzy_duplicates catches category typos
+    fuz_df = pd.DataFrame({"state": ["California"] * 10 + ["Californa"] * 2 + ["Texas"] * 8})
+    fuz = detect_fuzzy_duplicates(fuz_df, "state", threshold=85)
+    assert any({p["value_a"], p["value_b"]} == {"California", "Californa"} for p in fuz["candidate_pairs"])
+
+    # 5. analyze_temporal_issues catches large time gaps and Q1-vs-Q4 covariate drift
+    dates = list(pd.date_range("2025-01-01", periods=30, freq="D")) + list(pd.date_range("2025-06-01", periods=30, freq="D"))
+    rng = np.random.default_rng(11)
+    metric = np.concatenate([rng.normal(10, 1, 30), rng.normal(50, 1, 30)])
+    tdf = pd.DataFrame({"ts": dates, "metric": metric})
+    temp = analyze_temporal_issues(tdf, "ts")
+    assert temp["large_gaps_gt_5x_median"] >= 1
+    assert "metric" in temp["covariate_drift_q1_vs_q4"]
+
+    # 6. check_multicollinearity catches collinear features (VIF > 5)
+    x = rng.normal(0, 1, 120)
+    mc_df = pd.DataFrame({"x1": x, "x2": x * 2.0 + rng.normal(0, 0.01, 120), "z": rng.normal(0, 1, 120)})
+    vif = check_multicollinearity(mc_df, vif_threshold=5.0)
+    assert "x1" in vif["high_vif_columns"] and "x2" in vif["high_vif_columns"]
+    assert "z" not in vif["high_vif_columns"]
+
+    # 7. analyze_sparsity distinguishes sparse binary/zero columns
+    sp_df = pd.DataFrame({"flag": [0] * 90 + [1] * 10, "dense": list(range(100))})
+    sp = analyze_sparsity(sp_df, col_threshold_pct=70.0)
+    assert "flag" in sp["sparse_columns"] and sp["sparse_columns"]["flag"]["is_binary_01"] is True
+    assert "dense" not in sp["sparse_columns"]
+
 
 

@@ -6,7 +6,9 @@ description: Universal data profiling, entity granularity checks, mixed alphanum
 # EDA & Principled Data Cleaning
 
 ## 1. Universal Discovery & Anomaly Probe First (`mlt.deep_data_audit`)
+- For messy CSVs with unknown encodings/delimiters or `>50k` rows, use `mlt.smart_read_csv(path)` (handles `utf-8`/`latin-1`/`cp1252`, delimiter sniffing, and memory downcasting).
 - Run `mlt.deep_data_audit(df)` to uncover **unknown-unknown** syntactic patterns across the ENTIRE column (not just `head()`!): distinct format signatures (`$d,ddd.dd` vs `d.ddd,dd €` vs `dd/dd/dddd`), sentinel value spikes (`-999`, `?`, `0`), whitespace/case duplicates (`'Active'` vs `'ACTIVE'`), zeros/negatives, and exact duplicate counts.
+- When relevant, also run composable forensic probes: `mlt.detect_encoding_issues(df)` (mojibake, null bytes, BOM/zero-width chars), `mlt.check_cross_column_consistency(df)` (`end < start`, `revenue - cost != profit`, `age` vs `dob`), `mlt.detect_fuzzy_duplicates(df, col)` (category typos), `mlt.check_multicollinearity(df)` (VIF), and `mlt.analyze_sparsity(df)`.
 - Verify **what 1 row represents** (customer, order, transaction, time-step) and primary-key uniqueness.
 - For multi-file inputs, measure exact **key overlap %** and **cardinality (1:1, 1:N, M:N)** before merging. Warn or ask before M:N joins that multiply rows; report unmatched keys before choosing `inner` vs `left` vs `outer`.
 

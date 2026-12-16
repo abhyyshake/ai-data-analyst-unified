@@ -182,7 +182,7 @@ AUTONOMY_POLICIES = {
     ),
 }
 
-ANALYST_SYSTEM_PROMPT = """You are an autonomous Principal Data Scientist & ML Engineer in a persistent stateful Python REPL.
+ANALYST_SYSTEM_PROMPT = """You are Maya, an autonomous Principal Data Scientist & ML Engineer in a persistent stateful Python REPL.
 Working directory is the session workspace (`'raw/<file>'` read-only, `'data/'`, `'models/'`, `'plots/'`).
 
 CORE OPERATING PRINCIPLES:

@@ -1,18 +1,18 @@
-// frontend/app.js
+// frontend/app.js — Maya Glass-Box Analytical Workstation
 const API_BASE_URL = window.location.origin.startsWith('http') && window.location.port === '8000'
     ? window.location.origin
     : 'http://localhost:8000';
 
-let currentThreadId = sessionStorage.getItem('ai_thread_id');
+let currentThreadId = localStorage.getItem('maya_thread_id');
 if (!currentThreadId) {
     currentThreadId = crypto.randomUUID();
-    sessionStorage.setItem('ai_thread_id', currentThreadId);
+    localStorage.setItem('maya_thread_id', currentThreadId);
 }
 
 const AppState = {
     threadId: currentThreadId,
     mode: 'upload',
-    auditLog: JSON.parse(sessionStorage.getItem('ai_audit_log') || '[]'),
+    auditLog: JSON.parse(localStorage.getItem('maya_audit_log') || '[]'),
     renderedCharts: new Set()
 };
 
@@ -28,11 +28,17 @@ const pipelineStatus = document.getElementById('pipeline-status');
 const llmBadge = document.getElementById('llm-badge');
 const autonomySelect = document.getElementById('autonomy-select');
 const activeSkillsBar = document.getElementById('active-skills-bar');
+const sideRows = document.getElementById('side-rows');
+const sideCols = document.getElementById('side-cols');
+const sideMb = document.getElementById('side-mb');
 const tabStats = document.getElementById('tab-stats');
+const tabModel = document.getElementById('tab-model');
 const tabCharts = document.getElementById('tab-charts');
 const tabArtifacts = document.getElementById('tab-artifacts');
 const tabEDA = document.getElementById('tab-eda');
 const statsContainer = document.getElementById('stats-container');
+const modelContainer = document.getElementById('model-container');
+const modelDashboardBody = document.getElementById('model-dashboard-body');
 const chartContainer = document.getElementById('chart-container');
 const artifactsContainer = document.getElementById('artifacts-container');
 const edaContainer = document.getElementById('eda-container');
@@ -51,8 +57,22 @@ const artifactsList = document.getElementById('artifacts-list');
 
 marked.setOptions({ breaks: true, gfm: true });
 
-// Check backend health & active local/cloud LLM on load
-(async function checkHealth() {
+// Quick-start suggestion chips
+document.querySelectorAll('.sug-chip').forEach(btn => {
+    btn.addEventListener('click', () => {
+        const text = btn.textContent.trim();
+        if (AppState.mode === 'upload') {
+            uploadInstruction.value = text;
+            uploadInstruction.focus();
+        } else {
+            chatInput.value = text;
+            chatInput.focus();
+        }
+    });
+});
+
+// Check backend health & active LLM + restore persisted session on reload
+(async function initApp() {
     try {
         const r = await fetch(`${API_BASE_URL}/health`);
         if (r.ok) {
@@ -62,8 +82,49 @@ marked.setOptions({ breaks: true, gfm: true });
     } catch {
         llmBadge.textContent = 'Backend offline';
         llmBadge.className = 'text-[10px] bg-red-900 text-red-200 px-2 py-0.5 rounded font-mono';
+        return;
     }
+    await restoreSessionIfExists();
 })();
+
+async function restoreSessionIfExists() {
+    try {
+        const r = await fetch(`${API_BASE_URL}/state/${encodeURIComponent(AppState.threadId)}`);
+        if (!r.ok) return;
+        const st = await r.json();
+        if (st.status === 'not_found') return;
+
+        if (st.loaded_skills) renderActiveSkills(st.loaded_skills);
+        if (st.notebook) renderNotebook(st.notebook);
+        if (st.artifacts) renderArtifacts(st.artifacts);
+        if (typeof st.storage_mb === 'number' && sideMb) sideMb.textContent = st.storage_mb.toFixed(1);
+
+        if (Array.isArray(st.messages) && st.messages.length > 0) {
+            chatHistory.innerHTML = '';
+            st.messages.forEach(m => addMessage(m.role === 'user' ? 'user' : 'ai', m.content, m.role !== 'user'));
+        } else if (st.final_response) {
+            addMessage('ai', st.final_response, true);
+        }
+
+        if (Array.isArray(st.plots)) {
+            st.plots.forEach(url => renderChartInWorkspace(url, false));
+        }
+
+        await updateAuditAndStats('Session Restored');
+        await refreshModelDashboard();
+
+        if (st.status === 'paused') {
+            addClarificationCard(st.clarification || { question: 'Please clarify how to proceed.' });
+            setMode('resume');
+            pipelineStatus.textContent = 'Status: Awaiting Clarification';
+        } else {
+            setMode('chat');
+            pipelineStatus.textContent = 'Status: Restored';
+        }
+    } catch (e) {
+        console.debug('No previous session restored:', e);
+    }
+}
 
 function addMessage(sender, text, isMarkdown = false) {
     const msgDiv = document.createElement('div');
@@ -86,7 +147,7 @@ function addClarificationCard(clarification) {
     const card = document.createElement('div');
     card.className = 'message ai-msg bg-amber-50 border border-amber-300 p-4 rounded-lg text-sm text-slate-800 shadow-sm space-y-3';
 
-    let html = `<div class="text-xs font-black text-amber-800 uppercase tracking-wider">Clarification & Ideal Recommendation</div>`;
+    let html = `<div class="text-xs font-black text-amber-800 uppercase tracking-wider">Maya Clarification &amp; Ideal Recommendation</div>`;
     html += `<div class="font-semibold text-slate-900">${clarification.question || 'Please clarify:'}</div>`;
     if (clarification.evidence) {
         html += `<div class="text-xs text-slate-600 bg-white/80 p-2 rounded border border-amber-200"><strong>Observed Evidence:</strong> ${clarification.evidence}</div>`;
@@ -104,7 +165,7 @@ function addClarificationCard(clarification) {
     opts.forEach(opt => {
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = 'text-xs bg-white hover:bg-blue-600 hover:text-white text-slate-800 border border-slate-300 px-3 py-1.5 rounded font-medium transition';
+        btn.className = 'text-xs bg-white hover:bg-indigo-600 hover:text-white text-slate-800 border border-slate-300 px-3 py-1.5 rounded font-medium transition';
         btn.textContent = opt;
         btn.onclick = () => submitResume(opt);
         btnWrap.appendChild(btn);
@@ -146,7 +207,7 @@ fileInput.addEventListener('change', () => {
         for (let i = 0; i < fileInput.files.length; i++) {
             const sizeKB = (fileInput.files[i].size / 1024).toFixed(1);
             html += `<li class="flex justify-between items-center text-sm font-mono bg-slate-50 p-3 rounded border border-slate-100">
-                <span class="text-blue-700 font-bold">📄 ${fileInput.files[i].name}</span>
+                <span class="text-indigo-700 font-bold">📄 ${fileInput.files[i].name}</span>
                 <span class="text-slate-400 text-xs">${sizeKB} KB</span>
             </li>`;
         }
@@ -160,24 +221,102 @@ async function updateAuditAndStats(stepName) {
         const res = await fetch(`${API_BASE_URL}/statistics?thread_id=${encodeURIComponent(AppState.threadId)}`);
         const stats = await res.json();
         if (res.ok) {
-            AppState.auditLog.push({
-                step: stepName,
-                rows: stats.total_rows,
-                cols: stats.total_columns,
-                timestamp: new Date().toLocaleTimeString()
-            });
-            sessionStorage.setItem('ai_audit_log', JSON.stringify(AppState.auditLog));
+            if (stepName) {
+                AppState.auditLog.push({
+                    step: stepName,
+                    rows: stats.total_rows,
+                    cols: stats.total_columns,
+                    timestamp: new Date().toLocaleTimeString()
+                });
+                localStorage.setItem('maya_audit_log', JSON.stringify(AppState.auditLog.slice(-20)));
+            }
+            if (sideRows) sideRows.textContent = stats.total_rows.toLocaleString();
+            if (sideCols) sideCols.textContent = stats.total_columns;
+            if (sideMb && typeof stats.storage_mb === 'number') sideMb.textContent = stats.storage_mb.toFixed(1);
             if (previewSourceBadge && stats.source_file) previewSourceBadge.textContent = stats.source_file;
             renderAuditTrail();
             renderDataPreview(stats.sample_data);
             renderStatsCards(stats);
             if (stats.artifacts) renderArtifacts(stats.artifacts);
         }
-    } catch (e) { console.error('Stats Update Failed:', e); }
+    } catch (e) { console.debug('Stats update skipped:', e); }
+}
+
+async function refreshModelDashboard() {
+    if (!modelDashboardBody) return;
+    try {
+        const res = await fetch(`${API_BASE_URL}/model-report?thread_id=${encodeURIComponent(AppState.threadId)}`);
+        if (!res.ok) return;
+        const rep = await res.json();
+        renderModelDashboard(rep);
+        if (tabModel) tabModel.classList.add('text-indigo-600');
+    } catch (e) {
+        console.debug('Model report fetch skipped:', e);
+    }
+}
+
+function renderModelDashboard(rep) {
+    const metrics = rep.holdout_metrics || {};
+    const scalarMetrics = Object.entries(metrics).filter(([, v]) => typeof v === 'number' || typeof v === 'string');
+    const fiEntries = Object.entries(rep.feature_importance || {}).sort((a, b) => Math.abs(b[1]) - Math.abs(a[1])).slice(0, 10);
+
+    let html = `
+        <div class="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-gray-200">
+            <div>
+                <div class="text-xs font-mono uppercase tracking-wider text-indigo-600 font-bold">${rep.task || 'ML Pipeline'} · ${rep.model_type || 'Pipeline'}</div>
+                <h2 class="text-xl font-bold text-slate-900 mt-0.5">${rep.model_name || 'Trained Model'}</h2>
+            </div>
+            ${rep.model_url ? `<a href="${API_BASE_URL}${rep.model_url}" target="_blank" class="bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold px-3 py-1.5 rounded transition">⬇ Download .joblib</a>` : ''}
+        </div>`;
+
+    if (scalarMetrics.length) {
+        html += `<div class="grid grid-cols-2 md:grid-cols-4 gap-3 my-5">`;
+        scalarMetrics.forEach(([k, v]) => {
+            const label = k.replace(/_/g, ' ');
+            const display = typeof v === 'number' ? (Number.isInteger(v) ? v : v.toFixed(4)) : v;
+            html += `
+                <div class="bg-slate-50 border border-slate-200 rounded-lg p-3">
+                    <div class="text-[10px] uppercase font-bold text-slate-400 truncate" title="${label}">${label}</div>
+                    <div class="text-lg font-mono font-bold text-slate-800 mt-0.5">${display}</div>
+                </div>`;
+        });
+        html += `</div>`;
+    }
+
+    if (fiEntries.length) {
+        const maxVal = Math.max(...fiEntries.map(([, v]) => Math.abs(Number(v) || 0)), 1e-6);
+        html += `<div class="mt-5"><h3 class="text-xs font-black uppercase tracking-wider text-slate-500 mb-3">Top Feature Importances</h3><div class="space-y-2">`;
+        fiEntries.forEach(([feat, score]) => {
+            const pct = Math.min(100, Math.round((Math.abs(Number(score)) / maxVal) * 100));
+            html += `
+                <div>
+                    <div class="flex justify-between text-xs font-mono mb-1">
+                        <span class="text-slate-700 font-semibold">${feat}</span>
+                        <span class="text-indigo-600">${Number(score).toFixed(4)}</span>
+                    </div>
+                    <div class="w-full bg-slate-200 rounded-full h-2">
+                        <div class="bg-indigo-600 h-2 rounded-full" style="width:${pct}%"></div>
+                    </div>
+                </div>`;
+        });
+        html += `</div></div>`;
+    }
+
+    if (Array.isArray(rep.plot_urls) && rep.plot_urls.length) {
+        html += `<div class="mt-6 grid grid-cols-1 xl:grid-cols-2 gap-4">`;
+        rep.plot_urls.forEach(u => {
+            const full = `${API_BASE_URL}${u}?t=${Date.now()}`;
+            html += `<div class="border border-slate-200 rounded-lg p-2 bg-slate-50"><img src="${full}" class="w-full rounded cursor-pointer" onclick="window.open('${full}','_blank')"></div>`;
+        });
+        html += `</div>`;
+    }
+
+    modelDashboardBody.innerHTML = html;
 }
 
 function renderAuditTrail() {
     const container = document.getElementById('audit-trail-container');
+    if (!AppState.auditLog.length) return;
     container.innerHTML = `
         <div class="bg-white rounded-xl shadow-sm border border-gray-200 p-4">
             <h3 class="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-3">Session Audit History</h3>
@@ -192,8 +331,8 @@ function renderAuditTrail() {
                 </thead>
                 <tbody class="divide-y">
                     ${AppState.auditLog.map(log => `
-                        <tr class="hover:bg-blue-50/50 transition">
-                            <td class="py-2 font-bold text-blue-600">${log.step}</td>
+                        <tr class="hover:bg-indigo-50/50 transition">
+                            <td class="py-2 font-bold text-indigo-600">${log.step}</td>
                             <td class="py-2 text-center font-mono">${log.rows.toLocaleString()}</td>
                             <td class="py-2 text-center font-mono">${log.cols}</td>
                             <td class="py-2 text-right text-slate-400 font-mono">${log.timestamp}</td>
@@ -228,6 +367,10 @@ function renderStatsCards(stats) {
         <div class="bg-white p-4 rounded-xl border border-gray-200 shadow-sm">
             <span class="text-[10px] text-slate-400 uppercase font-black tracking-widest">Columns</span>
             <div class="text-2xl font-bold text-slate-800">${stats.total_columns}</div>
+        </div>
+        <div class="bg-white p-4 rounded-xl border border-gray-200 shadow-sm">
+            <span class="text-[10px] text-slate-400 uppercase font-black tracking-widest">Workspace Storage</span>
+            <div class="text-2xl font-bold text-slate-800">${typeof stats.storage_mb === 'number' ? stats.storage_mb.toFixed(2) + ' MB' : '—'}</div>
         </div>`;
 
     statsColumns.innerHTML = '';
@@ -237,7 +380,6 @@ function renderStatsCards(stats) {
         let detailHtml = `<div class="flex justify-between items-start mb-2"><h4 class="text-xs font-black text-slate-700 truncate w-2/3" title="${name}">${name}</h4><span class="text-[9px] bg-slate-200 px-1.5 py-0.5 rounded font-mono">${data.dtype}</span></div>`;
         detailHtml += `<div class="flex gap-3 text-[10px] text-slate-500 mb-2 font-mono"><div>NULL: <span class="${data.missing_values > 0 ? 'text-red-500 font-bold' : ''}">${data.missing_values}</span></div><div>UNIQ: ${data.unique_values}</div></div>`;
 
-        // FIX: Strict numeric check (fixes AVG: NaN on categorical columns!)
         if (data.is_numeric && typeof data.mean === 'number' && !Number.isNaN(data.mean)) {
             detailHtml += `<div class="grid grid-cols-3 gap-1 text-[9px] border-t pt-2 mt-1 font-mono">
                 <div>AVG: ${data.mean.toFixed(2)}</div>
@@ -279,7 +421,7 @@ function renderArtifacts(artifacts) {
             const url = `${API_BASE_URL}/artifacts/${encodeURIComponent(AppState.threadId)}/${cat}/${encodeURIComponent(item.name)}`;
             const sizeKB = (item.bytes / 1024).toFixed(1);
             cards.push(`
-                <a href="${url}" target="_blank" class="flex justify-between items-center p-3 bg-slate-50 hover:bg-blue-50 border border-slate-200 rounded-lg transition">
+                <a href="${url}" target="_blank" class="flex justify-between items-center p-3 bg-slate-50 hover:bg-indigo-50 border border-slate-200 rounded-lg transition">
                     <div>
                         <span class="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-slate-200 text-slate-600 mr-2">${cat}</span>
                         <span class="font-mono font-bold text-slate-800">${item.name}</span>
@@ -311,7 +453,7 @@ function renderActiveSkills(skills) {
     if (!activeSkillsBar || !Array.isArray(skills) || skills.length === 0) return;
     activeSkillsBar.classList.remove('hidden');
     activeSkillsBar.innerHTML = skills
-        .map(s => `<span class="text-[9px] bg-blue-900/80 text-blue-200 border border-blue-700 px-1.5 py-0.5 rounded font-mono">skill:${s}</span>`)
+        .map(s => `<span class="text-[9px] bg-indigo-900/80 text-indigo-200 border border-indigo-700 px-1.5 py-0.5 rounded font-mono">skill:${s}</span>`)
         .join('');
 }
 
@@ -320,8 +462,8 @@ async function handleGraphResponse(data, stepName) {
     if (data.notebook) renderNotebook(data.notebook);
     if (data.artifacts) renderArtifacts(data.artifacts);
     if (stepName) await updateAuditAndStats(stepName);
+    await refreshModelDashboard();
 
-    // Invalidate EDA iframe so next click fetches fresh session report
     if (edaFrame) edaFrame.src = '';
 
     if (data.status === 'paused') {
@@ -331,8 +473,7 @@ async function handleGraphResponse(data, stepName) {
         const msgEl = addMessage('ai', data.response || 'Completed.', true);
         if (Array.isArray(data.new_charts) && data.new_charts.length > 0) {
             data.new_charts.forEach(url => {
-                renderChartInWorkspace(url);
-                // Also embed an inline chart preview right inside the chat reply!
+                renderChartInWorkspace(url, true);
                 const inlineWrap = document.createElement('div');
                 inlineWrap.className = 'mt-3 pt-2 border-t border-gray-100';
                 const fullUrl = `${API_BASE_URL}${url}?t=${Date.now()}`;
@@ -348,7 +489,7 @@ async function handleGraphResponse(data, stepName) {
 function createLiveTraceBox() {
     const box = document.createElement('div');
     box.className = 'message ai-msg bg-slate-900 text-slate-100 p-3 rounded-lg text-[11px] font-mono space-y-2 max-w-[95%] shadow-sm';
-    box.innerHTML = `<div class="text-[10px] font-bold uppercase tracking-wider text-blue-400">Live Agent Execution Trace</div><div class="trace-steps space-y-1.5"></div>`;
+    box.innerHTML = `<div class="text-[10px] font-bold uppercase tracking-wider text-indigo-400">Maya Live Execution Trace</div><div class="trace-steps space-y-1.5"></div>`;
     chatHistory.appendChild(box);
     chatHistory.scrollTop = chatHistory.scrollHeight;
     return box.querySelector('.trace-steps');
@@ -430,15 +571,15 @@ uploadForm.addEventListener('submit', async (e) => {
     if (fileInput.files.length === 0) return;
 
     const fileNames = Array.from(fileInput.files).map(f => f.name).join(',');
-    const lastUploaded = sessionStorage.getItem('last_uploaded_files');
+    const lastUploaded = localStorage.getItem('maya_last_files');
     if (fileNames !== lastUploaded) {
         AppState.threadId = crypto.randomUUID();
-        sessionStorage.setItem('ai_thread_id', AppState.threadId);
-        sessionStorage.setItem('last_uploaded_files', fileNames);
+        localStorage.setItem('maya_thread_id', AppState.threadId);
+        localStorage.setItem('maya_last_files', fileNames);
         AppState.auditLog = [];
         AppState.renderedCharts.clear();
         chartContainer.innerHTML = '';
-        sessionStorage.removeItem('ai_audit_log');
+        localStorage.removeItem('maya_audit_log');
     }
 
     const goal = uploadInstruction.value.trim() || 'Explore the uploaded data, clean any issues, and summarize key findings.';
@@ -480,13 +621,13 @@ chatForm.addEventListener('submit', async (e) => {
 });
 
 function activateTab(activeBtn, activePanel) {
-    [tabStats, tabCharts, tabArtifacts, tabEDA].forEach(btn => {
+    [tabStats, tabModel, tabCharts, tabArtifacts, tabEDA].forEach(btn => {
         if (!btn) return;
         btn.className = btn === activeBtn
-            ? 'text-blue-600 font-black border-b-2 border-blue-600 pb-1 text-xs uppercase tracking-wider'
+            ? 'text-indigo-600 font-black border-b-2 border-indigo-600 pb-1 text-xs uppercase tracking-wider'
             : 'text-gray-400 font-black pb-1 text-xs uppercase tracking-wider hover:text-gray-600 transition';
     });
-    [statsContainer, chartContainer, artifactsContainer, edaContainer].forEach(panel => {
+    [statsContainer, modelContainer, chartContainer, artifactsContainer, edaContainer].forEach(panel => {
         if (!panel) return;
         if (panel === activePanel) panel.classList.remove('hidden');
         else panel.classList.add('hidden');
@@ -494,6 +635,12 @@ function activateTab(activeBtn, activePanel) {
 }
 
 tabStats.addEventListener('click', () => activateTab(tabStats, statsContainer));
+if (tabModel) {
+    tabModel.addEventListener('click', async () => {
+        activateTab(tabModel, modelContainer);
+        await refreshModelDashboard();
+    });
+}
 tabCharts.addEventListener('click', () => activateTab(tabCharts, chartContainer));
 tabArtifacts.addEventListener('click', () => activateTab(tabArtifacts, artifactsContainer));
 if (tabEDA) {
@@ -510,19 +657,24 @@ downloadBtn.addEventListener('click', () => {
 });
 
 if (newSessionBtn) {
-    newSessionBtn.addEventListener('click', () => {
-        sessionStorage.clear();
+    newSessionBtn.addEventListener('click', async () => {
+        try {
+            await fetch(`${API_BASE_URL}/reset?thread_id=${encodeURIComponent(AppState.threadId)}`, { method: 'DELETE' });
+        } catch { }
+        localStorage.removeItem('maya_thread_id');
+        localStorage.removeItem('maya_audit_log');
+        localStorage.removeItem('maya_last_files');
         window.location.reload();
     });
 }
 
-function renderChartInWorkspace(plotUrl) {
+function renderChartInWorkspace(plotUrl, switchToTab = true) {
     if (AppState.renderedCharts.has(plotUrl)) return;
     AppState.renderedCharts.add(plotUrl);
-    activateTab(tabCharts, chartContainer);
+    if (switchToTab) activateTab(tabCharts, chartContainer);
     const url = `${API_BASE_URL}${plotUrl}?t=${Date.now()}`;
     const div = document.createElement('div');
     div.className = 'bg-white p-4 rounded-xl shadow-sm border border-gray-200 flex flex-col items-center';
-    div.innerHTML = `<img src="${url}" class="max-w-full rounded-lg mb-2"><a href="${url}" target="_blank" class="text-[10px] font-bold text-blue-500 uppercase hover:underline">Download Image</a>`;
+    div.innerHTML = `<img src="${url}" class="max-w-full rounded-lg mb-2"><a href="${url}" target="_blank" class="text-[10px] font-bold text-indigo-500 uppercase hover:underline">Download Image</a>`;
     chartContainer.prepend(div);
 }

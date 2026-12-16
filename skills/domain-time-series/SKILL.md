@@ -9,6 +9,7 @@ description: Time-series forecasting and temporal modeling: strict chronological
 - **NEVER use random `train_test_split(..., shuffle=True)` or random `KFold` on time-series!** That leaks future information into the past and yields wildly optimistic fake metrics.
 - Sort chronologically; use **expanding-window or rolling-origin `TimeSeriesSplit`** and hold out the **most recent horizon** as the locked test set.
 - Confirm sampling frequency (hourly/daily/weekly/monthly), check for missing timestamps/gaps, and clarify the required **forecast horizon $H$** (e.g., 7 days vs 30 days ahead) if unspecified.
+- Run `mlt.analyze_temporal_issues(df, datetime_col)` first to audit irregular gaps (`>5x` median), timezone consistency, seasonality CV, recommended chronological 80/20 split, and Q1-vs-Q4 KS-test covariate drift.
 
 ## 2. Strictly Causal Feature Engineering
 - Every lag & rolling feature MUST be shifted by at least the forecast horizon (`shift(1)` for 1-step, `shift(H)` for direct $H$-step):

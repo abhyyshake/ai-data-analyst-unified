@@ -1,13 +1,12 @@
 # app/main.py
-"""FastAPI backend for the Autonomous AI Data Analyst & ML Agent.
+"""FastAPI backend for Maya — Autonomous AI Data Scientist & ML Agent.
 
-Key upgrades:
-  - Per-session isolated workspaces (`workspaces/{thread_id}/`) with read-only raw storage
+Key capabilities:
+  - Per-session isolated workspaces (`workspaces/{thread_id}/`) with read-only raw storage, disk quotas & TTL cleanup
   - Seamless Postgres -> local SQLite -> Memory checkpointer (runs locally without Docker!)
-  - Local Ollama (Mac M1) + Groq cloud provider support via `core/llm.py`
-  - Turn-scoped chart delivery (fixes stale chart re-rendering)
-  - Full artifact API for cleaned datasets, plots, trained ML pipelines, and reproducible scripts
-  - Non-blocking, auto-invalidating HTML EDA report generation
+  - 5-provider LLM factory (Local Ollama M1, Groq, OpenAI, Anthropic, Gemini) + optional Redis cache & Langfuse
+  - Direct SSE glass-box streaming, browser-refresh state rehydration (`GET /state/{thread_id}`),
+    Model Dashboard API (`GET /model-report`), session reset (`DELETE /reset`), and zero-retrain `POST /predict`
 """
 
 from __future__ import annotations
@@ -17,6 +16,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import tempfile
 from contextlib import asynccontextmanager
@@ -29,14 +29,20 @@ import pandas as pd
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from langgraph.types import Command
 
 from core.checkpointer import open_checkpointer
 from core.eda_report import generate_html_eda_report, load_tabular_file, pick_primary_dataset
-from core.llm import get_llm_info
-from core.sandbox import WORKSPACES_ROOT, sandbox_manager, sanitize_thread_id
+from core.llm import get_llm_info, init_optional_redis_cache
+from core.sandbox import (
+    QuotaExceededError,
+    WORKSPACES_ROOT,
+    cleanup_stale_workspaces,
+    sandbox_manager,
+    sanitize_thread_id,
+)
 from core.skills import delete_learned_skill, list_skills_metadata, load_skill_body
 from core.super_agent import build_super_graph
 
@@ -46,6 +52,8 @@ logger = logging.getLogger(__name__)
 
 WORKSPACES_ROOT.mkdir(parents=True, exist_ok=True)
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+MAX_FILES_PER_REQUEST = int(os.getenv("MAX_FILES_PER_REQUEST", "20"))
+ALLOWED_ORIGINS = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()] or ["*"]
 
 
 def _init_optional_callbacks() -> list:
@@ -63,32 +71,44 @@ def _init_optional_callbacks() -> list:
 
 
 CALLBACKS = _init_optional_callbacks()
+REDIS_CACHE_ACTIVE = init_optional_redis_cache()
 super_graph = build_super_graph()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    async with open_checkpointer(WORKSPACES_ROOT) as (checkpointer, backend_name):
-        app.state.checkpointer = checkpointer
-        app.state.checkpointer_backend = backend_name
-        app.state.compiled_graph = super_graph.compile(checkpointer=checkpointer)
-        logger.info("Agent ready | checkpointer=%s | llm=%s", backend_name, get_llm_info())
-        yield
-
-    sandbox_manager.close_all()
-    for cb in CALLBACKS:
-        if hasattr(cb, "flush"):
+    async def _ttl_cleanup_loop():
+        while True:
+            await asyncio.sleep(3600)
             try:
-                cb.flush()
-            except Exception:
-                pass
+                await asyncio.to_thread(cleanup_stale_workspaces, WORKSPACES_ROOT)
+            except Exception as exc:
+                logger.warning("Workspace TTL cleanup error: %s", exc)
+
+    cleanup_task = asyncio.create_task(_ttl_cleanup_loop())
+    try:
+        async with open_checkpointer(WORKSPACES_ROOT) as (checkpointer, backend_name):
+            app.state.checkpointer = checkpointer
+            app.state.checkpointer_backend = backend_name
+            app.state.compiled_graph = super_graph.compile(checkpointer=checkpointer)
+            logger.info("Maya ready | checkpointer=%s | llm=%s", backend_name, get_llm_info())
+            yield
+    finally:
+        cleanup_task.cancel()
+        sandbox_manager.close_all()
+        for cb in CALLBACKS:
+            if hasattr(cb, "flush"):
+                try:
+                    cb.flush()
+                except Exception:
+                    pass
 
 
-app = FastAPI(title="Autonomous AI Data Analyst & ML Agent", lifespan=lifespan)
+app = FastAPI(title="Maya — Autonomous AI Data Scientist & ML Agent", version="4.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -210,14 +230,182 @@ def _deep_clean_json(d: Any) -> Any:
     return _clean_json_val(d)
 
 
+@app.get("/")
+async def root_redirect():
+    """Redirect root URL directly to Maya's Glass-Box Web UI."""
+    return RedirectResponse(url="/ui/")
+
+
 @app.get("/health")
 async def health():
     return {
         "status": "ok",
+        "app": "Maya",
+        "version": "4.0",
         "llm": get_llm_info(),
         "checkpointer": getattr(app.state, "checkpointer_backend", "unknown"),
+        "redis_cache": REDIS_CACHE_ACTIVE,
         "skills_count": len(list_skills_metadata()),
     }
+
+
+@app.get("/state/{thread_id}")
+async def get_session_state(thread_id: str):
+    """Return persisted checkpointer & workspace state so browser refresh restores the session."""
+    safe_tid = sanitize_thread_id(thread_id)
+    config = _build_run_config(safe_tid)
+    snapshot = await app.state.compiled_graph.aget_state(config, subgraphs=True)
+    values = dict(getattr(snapshot, "values", {}) or {}) if snapshot else {}
+
+    ws_dir = WORKSPACES_ROOT / safe_tid
+    has_files = ws_dir.exists() and any(
+        (ws_dir / sub).exists() and any((ws_dir / sub).iterdir())
+        for sub in ("raw", "data", "models", "plots")
+    )
+    if not values and not has_files:
+        return {"status": "not_found", "thread_id": safe_tid}
+
+    sb = sandbox_manager.get(safe_tid)
+    inv = sb.list_workspace_inventory()
+    is_paused = bool(snapshot and snapshot.next)
+    clarification = None
+    if is_paused:
+        payload, _ = _extract_interrupt_payload(snapshot)
+        clarification = payload if isinstance(payload, dict) else {"question": str(payload or "")}
+
+    raw_msgs = values.get("messages") or []
+    chat_history = []
+    for m in raw_msgs[-20:]:
+        role = "user" if getattr(m, "type", "") == "human" else "ai"
+        content = getattr(m, "content", "")
+        if isinstance(content, str) and content.strip():
+            chat_history.append({"role": role, "content": content})
+
+    plot_urls = [f"/artifacts/{safe_tid}/plots/{it['name']}" for it in inv.get("plots", [])]
+    return Response(
+        content=json.dumps(
+            _deep_clean_json(
+                {
+                    "status": "paused" if is_paused else "complete",
+                    "thread_id": safe_tid,
+                    "clarification": clarification,
+                    "final_response": values.get("final_response", ""),
+                    "messages": chat_history,
+                    "loaded_skills": values.get("loaded_skills", []),
+                    "notebook": values.get("notebook", {}),
+                    "artifacts": inv,
+                    "plots": plot_urls,
+                    "storage_mb": sb.storage_mb(),
+                    "token_usage": values.get("token_usage", {}),
+                }
+            )
+        ),
+        media_type="application/json",
+    )
+
+
+@app.get("/model-report")
+async def get_model_report(thread_id: str = Query("default")):
+    """Return structured metrics, feature importance, and diagnostic plots for the latest trained model."""
+    safe_tid = sanitize_thread_id(thread_id)
+    sb = sandbox_manager.get(safe_tid)
+    if not sb.models_dir.exists():
+        return JSONResponse(status_code=404, content={"error": "No trained model found in this session."})
+
+    plot_urls = [
+        f"/artifacts/{safe_tid}/plots/{p.name}"
+        for p in sorted(sb.plots_dir.glob("*.png"), key=lambda x: x.stat().st_mtime, reverse=True)
+    ]
+
+    # 1. Preferred: structured JSON report saved by mlt.evaluate_and_save_diagnostics
+    json_reports = sorted(sb.models_dir.glob("*_report.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if json_reports:
+        try:
+            data = json.loads(json_reports[0].read_text(encoding="utf-8"))
+            data["plot_urls"] = plot_urls
+            model_fname = Path(data.get("model_path", "")).name
+            if model_fname:
+                data["model_url"] = f"/artifacts/{safe_tid}/models/{model_fname}"
+            return Response(content=json.dumps(_deep_clean_json(data)), media_type="application/json")
+        except Exception as exc:
+            logger.warning("Failed reading model report JSON: %s", exc)
+
+    # 2. Fallback: parse Model Card markdown (*_card.md)
+    cards = sorted(sb.models_dir.glob("*_card.md"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if cards:
+        md_text = cards[0].read_text(encoding="utf-8")
+        metrics: Dict[str, Any] = {}
+        m_json = re.search(r"## Holdout Test Metrics\s*```json\s*(\{.*?\})\s*```", md_text, re.DOTALL)
+        if m_json:
+            try:
+                metrics = json.loads(m_json.group(1))
+            except Exception:
+                pass
+        m_task = re.search(r"\*\*Task:\*\*\s*`([^`]+)`", md_text)
+        m_name = re.search(r"# Model Card:\s*`([^`]+)`", md_text)
+        feat_imp: Dict[str, float] = {}
+        for m_fi in re.finditer(r"^- `([^`]+)`:\s*([+-]?\d+(?:\.\d+)?)", md_text, re.MULTILINE):
+            feat_imp[m_fi.group(1)] = float(m_fi.group(2))
+        model_name = m_name.group(1) if m_name else cards[0].stem.replace("_card", "")
+        joblib_path = sb.models_dir / f"{model_name}.joblib"
+        return Response(
+            content=json.dumps(
+                _deep_clean_json(
+                    {
+                        "model_name": model_name,
+                        "model_type": "Pipeline",
+                        "task": m_task.group(1) if m_task else "classification",
+                        "holdout_metrics": metrics,
+                        "feature_importance": feat_imp,
+                        "plot_urls": plot_urls,
+                        "model_url": f"/artifacts/{safe_tid}/models/{joblib_path.name}" if joblib_path.exists() else None,
+                    }
+                )
+            ),
+            media_type="application/json",
+        )
+
+    # 3. Fallback: inspect latest .joblib directly
+    joblibs = sorted(sb.models_dir.glob("*.joblib"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not joblibs:
+        return JSONResponse(status_code=404, content={"error": "No trained model found in this session."})
+
+    latest = joblibs[0]
+    try:
+        model = await asyncio.to_thread(joblib.load, latest)
+        metrics = {}
+        if hasattr(model, "threshold"):
+            metrics["threshold_used"] = round(float(model.threshold), 4)
+        if getattr(model, "brier_after", None) is not None:
+            metrics["brier_score"] = round(float(model.brier_after), 4)
+        expected = [str(c) for c in getattr(model, "feature_names_in_", [])]
+        return Response(
+            content=json.dumps(
+                _deep_clean_json(
+                    {
+                        "model_name": latest.stem,
+                        "model_type": type(model).__name__,
+                        "task": "classification" if hasattr(model, "predict_proba") else "regression",
+                        "expected_features": expected,
+                        "holdout_metrics": metrics,
+                        "feature_importance": {},
+                        "plot_urls": plot_urls,
+                        "model_url": f"/artifacts/{safe_tid}/models/{latest.name}",
+                    }
+                )
+            ),
+            media_type="application/json",
+        )
+    except Exception as exc:
+        return JSONResponse(status_code=500, content={"error": f"Failed to inspect model: {exc}"})
+
+
+@app.delete("/reset")
+async def reset_session(thread_id: str = Query(...)):
+    """Terminate sandbox worker and wipe all files for a session."""
+    safe_tid = sanitize_thread_id(thread_id)
+    sandbox_manager.reset_session(safe_tid)
+    return {"status": "reset", "thread_id": safe_tid}
 
 
 @app.get("/skills")
@@ -299,18 +487,23 @@ async def upload_files_stream(
     autonomy_mode: str = Form("balanced"),
     files: List[UploadFile] = File(...),
 ):
+    if len(files) > MAX_FILES_PER_REQUEST:
+        raise HTTPException(status_code=400, detail=f"Maximum {MAX_FILES_PER_REQUEST} files per request.")
     safe_tid = sanitize_thread_id(thread_id)
     sb = sandbox_manager.get(safe_tid)
     registered_paths: List[str] = []
-    for uf in files:
-        safe_name = Path(uf.filename or "upload.dat").name
-        with tempfile.NamedTemporaryFile(delete=False) as tmp:
-            shutil.copyfileobj(uf.file, tmp)
-            tmp_path = Path(tmp.name)
-        try:
-            registered_paths.append(str(sb.register_raw_file(tmp_path, dest_name=safe_name)))
-        finally:
-            tmp_path.unlink(missing_ok=True)
+    try:
+        for uf in files:
+            safe_name = Path(uf.filename or "upload.dat").name
+            with tempfile.NamedTemporaryFile(delete=False) as tmp:
+                shutil.copyfileobj(uf.file, tmp)
+                tmp_path = Path(tmp.name)
+            try:
+                registered_paths.append(str(sb.register_raw_file(tmp_path, dest_name=safe_name)))
+            finally:
+                tmp_path.unlink(missing_ok=True)
+    except QuotaExceededError as exc:
+        raise HTTPException(status_code=507, detail=str(exc))
     goal = user_input.strip() or "Explore the uploaded data, clean any issues, and summarize key findings."
     mode = autonomy_mode.strip().lower() if autonomy_mode.strip().lower() in ("autonomous", "balanced", "collaborative") else "balanced"
     config = _build_run_config(safe_tid)
@@ -360,6 +553,8 @@ async def upload_files(
     files: List[UploadFile] = File(...),
 ):
     """Upload one or more datasets into a session-isolated read-only raw/ workspace and start the agent."""
+    if len(files) > MAX_FILES_PER_REQUEST:
+        raise HTTPException(status_code=400, detail=f"Maximum {MAX_FILES_PER_REQUEST} files per request.")
     try:
         safe_tid = sanitize_thread_id(thread_id)
         sb = sandbox_manager.get(safe_tid)
@@ -393,6 +588,8 @@ async def upload_files(
         snapshot = await app.state.compiled_graph.aget_state(config, subgraphs=True)
         return _format_graph_result(safe_tid, snapshot, output)
 
+    except QuotaExceededError as e:
+        return JSONResponse(status_code=507, content={"error": str(e)})
     except Exception as e:
         logger.error("Upload error: %s", e, exc_info=True)
         return JSONResponse(status_code=500, content={"error": str(e)})
@@ -579,6 +776,7 @@ async def get_data_statistics(thread_id: str = Query("default")):
             "source_file": f"{dataset_path.parent.name}/{dataset_path.name}",
             "total_rows": len(df),
             "total_columns": len(df.columns),
+            "storage_mb": sb.storage_mb(),
             "columns": columns_info,
             "sample_data": df.head(10).to_dict(orient="records"),
             "artifacts": sb.list_workspace_inventory(),

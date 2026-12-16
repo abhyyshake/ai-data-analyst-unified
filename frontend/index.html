@@ -3,22 +3,34 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Autonomous AI Data Scientist & ML Workstation</title>
+    <title>Maya — Autonomous AI Data Scientist & ML Workstation</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
     <link rel="stylesheet" href="style.css">
 </head>
 <body class="bg-gray-50 h-screen flex overflow-hidden font-sans text-gray-900">
 
+    <!-- Left Sidebar: Maya Control & Glass-Box Conversation -->
     <div class="w-1/3 min-w-[400px] bg-white border-r border-gray-200 flex flex-col h-full shadow-lg z-10">
         <div class="p-4 border-b border-gray-200 bg-slate-900 text-white">
-            <h1 class="text-lg font-bold flex items-center gap-2">
-                <span class="bg-blue-500 p-1 rounded">📊</span> Autonomous AI Data Scientist
-            </h1>
-            <div class="flex justify-between items-center mt-1">
-                <p id="pipeline-status" class="text-[11px] text-slate-400 uppercase tracking-widest font-bold">Status: Ready</p>
-                <span id="llm-badge" class="text-[10px] bg-slate-800 text-emerald-400 px-2 py-0.5 rounded font-mono">LLM: checking...</span>
+            <div class="flex items-center justify-between">
+                <h1 class="text-lg font-bold flex items-center gap-2.5">
+                    <span class="w-6 h-6 rounded-full bg-gradient-to-tr from-indigo-500 via-blue-500 to-emerald-400 shadow-md inline-block ring-2 ring-indigo-300/40"></span>
+                    <span>Maya</span>
+                    <span class="text-[10px] font-mono bg-slate-800 text-indigo-300 px-1.5 py-0.5 rounded border border-slate-700">v4.0</span>
+                </h1>
+                <span id="llm-badge" class="text-[10px] bg-slate-800 text-emerald-400 px-2 py-0.5 rounded font-mono truncate max-w-[200px]">LLM: checking...</span>
             </div>
+
+            <div class="flex justify-between items-center mt-1.5">
+                <p id="pipeline-status" class="text-[11px] text-slate-400 uppercase tracking-widest font-bold">Status: Ready</p>
+                <div class="flex gap-2 text-[10px] font-mono text-slate-400">
+                    <span>Rows:<strong id="side-rows" class="text-slate-200 ml-0.5">—</strong></span>
+                    <span>Cols:<strong id="side-cols" class="text-slate-200 ml-0.5">—</strong></span>
+                    <span>MB:<strong id="side-mb" class="text-slate-200 ml-0.5">—</strong></span>
+                </div>
+            </div>
+
             <div class="flex items-center justify-between gap-2 mt-2 pt-2 border-t border-slate-800">
                 <label for="autonomy-select" class="text-[10px] text-slate-400 uppercase font-bold">Involvement:</label>
                 <select id="autonomy-select" class="bg-slate-800 text-slate-200 text-[11px] px-2 py-0.5 rounded border border-slate-700 outline-none">
@@ -31,42 +43,51 @@
         </div>
 
         <div id="chat-history" class="flex-1 overflow-y-auto p-4 space-y-4 bg-gray-50">
-            <div class="message ai-msg bg-white border border-gray-200 p-3 rounded-lg text-sm shadow-sm">
-                Upload any dataset(s) and describe your goal (analysis, cleaning, visualization, or building an ML model). I will explore the data first, ask targeted clarification questions only when genuinely ambiguous, and verify all outputs.
+            <div class="message ai-msg bg-white border border-gray-200 p-3.5 rounded-lg text-sm shadow-sm">
+                <strong class="text-slate-900">Hello, I'm Maya.</strong> Upload messy CSV, Excel, Parquet, or JSON files and describe your goal. I'll audit hidden data traps, statistically test informative missingness (MCAR/MAR/MNAR), ask clarifying questions with <em>Ideal Recommendations</em> only when genuinely ambiguous, build calibrated leak-free ML pipelines, and verify all outputs.
             </div>
         </div>
 
-        <div class="p-4 border-t border-gray-200 bg-white">
-            <form id="upload-form" class="space-y-3">
-                <input type="file" id="file-input" multiple accept=".csv,.tsv,.xlsx,.xls,.parquet,.json,.jsonl,.txt,.db,.sqlite" class="block w-full text-xs text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-md file:border-0 file:text-xs file:font-bold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100">
-                <input type="text" id="upload-instruction" placeholder="Goal (e.g. 'Clean data & build churn model')" class="w-full p-2 border border-gray-300 rounded text-sm focus:ring-2 focus:ring-blue-500 outline-none">
-                <button type="submit" class="w-full bg-blue-600 text-white font-bold py-2 rounded hover:bg-blue-700 transition shadow-md">Start Autonomous Analysis</button>
+        <div class="p-4 border-t border-gray-200 bg-white space-y-2.5">
+            <!-- Quick-Start Suggestion Chips -->
+            <div id="suggestion-chips" class="flex flex-wrap gap-1.5">
+                <button type="button" class="sug-chip text-[10px] bg-slate-100 hover:bg-indigo-50 hover:text-indigo-700 text-slate-600 px-2 py-1 rounded border border-slate-200 transition">Clean &amp; check MNAR missingness</button>
+                <button type="button" class="sug-chip text-[10px] bg-slate-100 hover:bg-indigo-50 hover:text-indigo-700 text-slate-600 px-2 py-1 rounded border border-slate-200 transition">Train calibrated ML model (10:1 FN:FP cost)</button>
+                <button type="button" class="sug-chip text-[10px] bg-slate-100 hover:bg-indigo-50 hover:text-indigo-700 text-slate-600 px-2 py-1 rounded border border-slate-200 transition">Plot key distributions &amp; correlations</button>
+            </div>
+
+            <form id="upload-form" class="space-y-2.5">
+                <input type="file" id="file-input" multiple accept=".csv,.tsv,.xlsx,.xls,.parquet,.json,.jsonl,.txt,.db,.sqlite" class="block w-full text-xs text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-md file:border-0 file:text-xs file:font-bold file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100">
+                <input type="text" id="upload-instruction" placeholder="Goal (e.g. 'Clean data & build calibrated churn model')" class="w-full p-2 border border-gray-300 rounded text-sm focus:ring-2 focus:ring-indigo-500 outline-none">
+                <button type="submit" class="w-full bg-indigo-600 text-white font-bold py-2 rounded hover:bg-indigo-700 transition shadow-md">Launch Maya Analysis</button>
             </form>
 
             <form id="chat-form" class="hidden flex gap-2">
-                <input type="text" id="chat-input" placeholder="Ask a question, request a model, or answer clarification..." class="flex-1 p-2 border border-gray-300 rounded text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                <input type="text" id="chat-input" placeholder="Ask Maya a question, request a chart, or answer clarification..." class="flex-1 p-2 border border-gray-300 rounded text-sm focus:ring-2 focus:ring-indigo-500 outline-none">
                 <button type="submit" class="bg-slate-900 text-white px-4 py-2 rounded font-bold hover:bg-slate-800 transition">Send</button>
             </form>
 
-            <div id="loading-indicator" class="hidden text-center mt-3 text-xs font-bold text-blue-600 flex items-center justify-center gap-2 italic">
-                <div class="animate-spin rounded-full h-3 w-3 border-b-2 border-blue-600"></div>
-                Agent is exploring & computing...
+            <div id="loading-indicator" class="hidden text-center mt-2 text-xs font-bold text-indigo-600 flex items-center justify-center gap-2 italic">
+                <div class="animate-spin rounded-full h-3 w-3 border-b-2 border-indigo-600"></div>
+                Maya is exploring &amp; computing...
             </div>
         </div>
     </div>
 
+    <!-- Right Workspace: Stats, Model Dashboard, Visualizations, Artifacts, EDA -->
     <div class="flex-1 flex flex-col h-full bg-slate-100 overflow-hidden">
 
         <div class="bg-white border-b border-gray-200 px-6 py-3 flex justify-between items-center shadow-sm">
             <div class="flex gap-6">
-                <button id="tab-stats" class="text-blue-600 font-black border-b-2 border-blue-600 pb-1 text-xs uppercase tracking-wider">Stats & Preview</button>
+                <button id="tab-stats" class="text-indigo-600 font-black border-b-2 border-indigo-600 pb-1 text-xs uppercase tracking-wider">Stats &amp; Preview</button>
+                <button id="tab-model" class="text-gray-400 font-black pb-1 text-xs uppercase tracking-wider hover:text-gray-600 transition">Model Dashboard</button>
                 <button id="tab-charts" class="text-gray-400 font-black pb-1 text-xs uppercase tracking-wider hover:text-gray-600 transition">Visualizations</button>
-                <button id="tab-artifacts" class="text-gray-400 font-black pb-1 text-xs uppercase tracking-wider hover:text-gray-600 transition">Models & Artifacts</button>
+                <button id="tab-artifacts" class="text-gray-400 font-black pb-1 text-xs uppercase tracking-wider hover:text-gray-600 transition">Artifacts &amp; Notebook</button>
                 <button id="tab-eda" class="hidden text-gray-400 font-black pb-1 text-xs uppercase tracking-wider hover:text-gray-600 transition">EDA Report</button>
             </div>
 
             <div class="flex gap-2">
-                <button id="new-session-btn" class="bg-slate-200 text-slate-700 px-3 py-1.5 rounded text-xs font-bold hover:bg-slate-300 transition">New Session</button>
+                <button id="new-session-btn" class="bg-slate-200 text-slate-700 px-3 py-1.5 rounded text-xs font-bold hover:bg-slate-300 transition">Reset Session</button>
                 <button id="download-btn" class="hidden bg-emerald-600 text-white px-4 py-1.5 rounded text-xs font-bold hover:bg-emerald-700 transition flex items-center gap-2 shadow-sm">
                     📥 Download Data
                 </button>
@@ -76,8 +97,11 @@
         <div class="flex-1 overflow-y-auto p-6 space-y-6">
 
             <div id="workspace-empty" class="h-full flex flex-col items-center justify-center text-gray-400 space-y-4">
-                <div class="p-6 bg-white rounded-full shadow-inner text-2xl">📄</div>
-                <p class="font-medium">No data uploaded yet. Select CSV, Excel, Parquet, or JSON files to begin.</p>
+                <div class="w-16 h-16 rounded-full bg-gradient-to-tr from-indigo-500 via-blue-500 to-emerald-400 shadow-lg flex items-center justify-center text-white text-2xl font-bold">M</div>
+                <div class="text-center space-y-1">
+                    <p class="font-semibold text-slate-600 text-base">Maya Analytical Workstation</p>
+                    <p class="text-sm text-gray-400">Upload CSV, Excel, Parquet, or JSON datasets on the left to begin.</p>
+                </div>
             </div>
 
             <div id="stats-container" class="hidden space-y-6">
@@ -96,7 +120,7 @@
                     </div>
                 </div>
 
-                <div id="stats-overview" class="grid grid-cols-2 gap-4"></div>
+                <div id="stats-overview" class="grid grid-cols-3 gap-4"></div>
 
                 <div class="bg-white rounded-xl shadow-sm border border-gray-200 p-6">
                     <h3 class="text-sm font-bold text-slate-700 uppercase tracking-tight mb-4">Column Summary</h3>
@@ -104,15 +128,22 @@
                 </div>
             </div>
 
+            <!-- Dedicated Model Dashboard Tab -->
+            <div id="model-container" class="hidden space-y-6 pb-10">
+                <div id="model-dashboard-body" class="bg-white rounded-xl shadow-sm border border-gray-200 p-6 text-sm text-slate-500">
+                    No trained model in this session yet. Ask Maya to train a predictive model to populate holdout metrics, Bayesian cost savings, and feature importance bars here.
+                </div>
+            </div>
+
             <div id="chart-container" class="hidden grid grid-cols-1 xl:grid-cols-2 gap-6 pb-10"></div>
 
             <div id="artifacts-container" class="hidden space-y-6 pb-10">
                 <div id="notebook-panel" class="bg-white rounded-xl shadow-sm border border-gray-200 p-5">
-                    <h3 class="text-xs font-black text-slate-500 uppercase tracking-wider mb-3">Agent Working Notebook (Verified Facts, Assumptions & Experiments)</h3>
+                    <h3 class="text-xs font-black text-slate-500 uppercase tracking-wider mb-3">Maya Working Notebook (Verified Facts, Assumptions &amp; Experiments)</h3>
                     <div id="notebook-content" class="text-xs text-slate-700 space-y-2">No notes yet.</div>
                 </div>
                 <div id="files-panel" class="bg-white rounded-xl shadow-sm border border-gray-200 p-5">
-                    <h3 class="text-xs font-black text-slate-500 uppercase tracking-wider mb-3">Generated Datasets, Models & Scripts</h3>
+                    <h3 class="text-xs font-black text-slate-500 uppercase tracking-wider mb-3">Generated Datasets, Models &amp; Plots</h3>
                     <div id="artifacts-list" class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">No artifacts yet.</div>
                 </div>
             </div>

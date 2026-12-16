@@ -268,3 +268,98 @@ def test_fastapi_endpoints_session_isolation_and_no_stale_charts(tmp_path: Path,
         r_eda = client.get(f"/generate-eda?thread_id={tid}")
         assert r_eda.status_code == 200
         assert "Exploratory Data Analysis Report" in r_eda.text
+
+        # 5. State rehydration (GET /state/{thread_id}) works for active & missing sessions
+        r_st = client.get(f"/state/{tid}")
+        assert r_st.status_code == 200
+        st_body = r_st.json()
+        assert st_body["status"] == "complete"
+        assert st_body["thread_id"] == tid
+        assert len(st_body["plots"]) >= 1
+
+        r_missing = client.get("/state/nonexistent-maya-session-xyz")
+        assert r_missing.status_code == 200
+        assert r_missing.json()["status"] == "not_found"
+
+        # 6. Session reset (DELETE /reset) wipes workspace cleanly
+        r_reset = client.delete(f"/reset?thread_id={tid}")
+        assert r_reset.status_code == 200
+        assert r_reset.json()["status"] == "reset"
+        assert client.get(f"/statistics?thread_id={tid}").status_code == 404
+
+
+def test_model_report_quota_ttl_and_5_provider_llm(tmp_path: Path, monkeypatch):
+    import os
+    import time
+    import numpy as np
+    from sklearn.linear_model import LogisticRegression
+    import app.main as main_mod
+    from core.llm import _SerializedLLM, clear_llm_cache, get_llm_info, get_model_name
+    from core.ml_toolkit import evaluate_and_save_diagnostics
+    from core.sandbox import QuotaExceededError, SessionSandbox, cleanup_stale_workspaces
+
+    # 1. Verify 5-provider LLM factory resolution
+    for prov, expected_sub in (
+        ("ollama", "qwen3"),
+        ("groq", "gpt-oss"),
+        ("openai", "gpt-4o"),
+        ("anthropic", "claude"),
+        ("gemini", "gemini"),
+    ):
+        monkeypatch.setenv("LLM_PROVIDER", prov)
+        clear_llm_cache()
+        assert expected_sub in get_model_name("analyst").lower()
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    clear_llm_cache()
+    assert get_llm_info()["serialized_lock"] is True
+
+    # Verify _SerializedLLM wrapper delegates cleanly
+    class _Dummy:
+        def invoke(self, x):
+            return f"ok:{x}"
+        def bind_tools(self, t):
+            return self
+    ser = _SerializedLLM(_Dummy())
+    assert ser.bind_tools([]).invoke("hi") == "ok:hi"
+
+    # 2. Verify workspace quota & TTL eviction
+    sb = SessionSandbox("quota-test", base_dir=tmp_path)
+    big_file = tmp_path / "payload.bin"
+    big_file.write_bytes(b"x" * 2048)
+    sb.register_raw_file(big_file)
+    assert sb.storage_mb() >= 0.0
+    with pytest.raises(QuotaExceededError):
+        sb.check_quota(max_mb=0.0001)
+    sb.close()
+
+    # Backdate workspace mtime by 48h and confirm TTL cleanup evicts it safely (incl. read-only raw/)
+    old_ts = time.time() - 48 * 3600
+    for f in sb.workspace_dir.rglob("*"):
+        try:
+            os.utime(f, (old_ts, old_ts))
+        except Exception:
+            pass
+    evicted = cleanup_stale_workspaces(base_dir=tmp_path, ttl_hours=24)
+    assert "quota-test" in evicted
+    assert not sb.workspace_dir.exists()
+
+    # 3. Verify GET /model-report reads structured report written by evaluate_and_save_diagnostics
+    tid = "model-report-test"
+    ms = sandbox_manager.get(tid)
+    rng = np.random.default_rng(7)
+    X_te = pd.DataFrame({"a": rng.normal(0, 1, 40), "b": rng.normal(0, 1, 40)})
+    y_te = pd.Series((X_te["a"] + X_te["b"] > 0).astype(int))
+    clf = LogisticRegression().fit(X_te, y_te)
+    evaluate_and_save_diagnostics(
+        clf, X_te, y_te, task="classification",
+        plots_dir=ms.plots_dir, models_dir=ms.models_dir, model_name="maya_demo_clf",
+    )
+    with TestClient(main_mod.app) as client:
+        r = client.get(f"/model-report?thread_id={tid}")
+        assert r.status_code == 200
+        rep = r.json()
+        assert rep["model_name"] == "maya_demo_clf"
+        assert "roc_auc" in rep["holdout_metrics"]
+        assert len(rep["plot_urls"]) >= 1
+    sandbox_manager.reset_session(tid)
+
